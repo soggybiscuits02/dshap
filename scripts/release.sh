@@ -50,6 +50,6 @@ git push origin "$TAG"
 
 echo "==> Creating GitHub Release $TAG"
 gh release create "$TAG" --title "dshap $TAG" \
-    --notes "See PLAN_CI_HARDENING.md and CHANGELOG.md." || true
+    --notes "See CHANGELOG.md for what changed, and docs/RELEASING.md for what ships." || true
 
 echo "==> Release $TAG complete"

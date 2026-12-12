@@ -12,10 +12,21 @@ ABIs**.
 
 ## [Unreleased]
 
-Everything below is from the pre-release hardening review. Nothing here has
-shipped under a tag yet: the first tag (`v0.1.0`) folds this block into the
-initial release described at the end of this file. The procedure, including the
-three places the version has to agree, is in `docs/RELEASING.md`.
+Nothing yet.
+
+## [0.3.0] — 2026-12-12
+
+First release published to an index. Git tags `v0.1.0` and `v0.2.0` predate it
+and were never uploaded anywhere, so the number continues from them: installed
+versions stay monotonic and a published artifact never shares a version with a
+tag pointing at different code.
+
+The sections below are the pre-release hardening review, folded in at the tag.
+Initial scope: Rust core (KNN-Shapley kernels, RFC 6962 and
+OpenZeppelin Merkle trees, streaming ingest), Python engine (exact / TMC / KNN
+estimators, manifests, pruning, validator aggregation, local API), PyO3 bindings,
+Stylus WASM verification crate, and the Solidity registry/escrow contracts with
+stateful invariant fuzzing.
 
 ### Fixed
 
@@ -142,11 +153,3 @@ three places the version has to agree, is in `docs/RELEASING.md`.
 - Lint scoping: `examples/`, `scripts/`, `tools/` and `benchmarks/` relax the
   demo-code rules (docstring shape, `assert`, line length) but still enforce the
   defect-catching ones (`F`, `E9`).
-
-## [0.1.0] — unreleased
-
-Initial pre-release: Rust core (KNN-Shapley kernels, RFC 6962 and OpenZeppelin
-Merkle trees, streaming ingest), Python engine (exact / TMC / KNN estimators,
-manifests, pruning, validator aggregation, local API), PyO3 bindings, Stylus
-WASM verification crate, and the Solidity registry/escrow contracts with
-stateful invariant fuzzing.

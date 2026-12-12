@@ -29,8 +29,8 @@ To cut a release:
 # 1. bump versions (all three move independently, see below)
 #    pyproject.toml [project].version, crates/*/Cargo.toml
 # 2. update CHANGELOG.md: move [Unreleased] under the new version
-git commit -am "release: v0.2.0"
-git tag v0.2.0
+git commit -am "release: v0.3.0"
+git tag v0.3.0
 git push origin main --tags        # tag triggers publish.yml
 ```
 
@@ -38,7 +38,7 @@ Then verify from a clean environment — not the checkout:
 
 ```bash
 python -m venv /tmp/rel && . /tmp/rel/bin/activate
-pip install dshap-engine==0.2.0 dshap-python==0.2.0
+pip install dshap-engine==0.3.0 dshap-python==0.3.0
 python -c "import dshap, dshap_python; print(dshap.__version__, dshap_python.__version__)"
 dshap demo
 ```

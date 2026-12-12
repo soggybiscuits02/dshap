@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "dshap-engine"
-version = "0.1.0"
+version = "0.3.0"
 description = "Data Shapley valuation engine with an oracle-backed correctness harness"
 readme = "README.md"
 requires-python = ">=3.11"
