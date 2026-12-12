@@ -13,7 +13,9 @@ ABIs**.
 ## [Unreleased]
 
 Everything below is from the pre-release hardening review. Nothing here has
-shipped under a tag yet.
+shipped under a tag yet: the first tag (`v0.1.0`) folds this block into the
+initial release described at the end of this file. The procedure, including the
+three places the version has to agree, is in `docs/RELEASING.md`.
 
 ### Fixed
 
@@ -118,6 +120,12 @@ shipped under a tag yet.
   tests, held to `rtol=1e-7` — the floor imposed by the Rust kernel packing
   distances as `f32` for its single-comparison sort — while efficiency and the
   zero clone payout are asserted at `1e-12` on each backend independently.
+- **`pytest` no longer errors on a clean source checkout.** `tests/test_bittensor_hook.py`
+  imported the compiled `dshap_python` extension at module scope, so a fresh
+  clone that had not run `maturin develop` failed collection — the suite looked
+  broken before a single test ran. The module now skips its five tests with a
+  message naming the missing build step. A plain checkout reports 252 passed and
+  12 skipped out of the same 264 tests CI runs; CI still runs all of them.
 
 ### Changed
 
@@ -126,7 +134,7 @@ shipped under a tag yet.
   `python -m build` and most editors assume a setuptools build that does not
   exist. `ROOT` now resolves one level up.
 - The README's test counts were stale (it claimed 210 Python tests; the suite
-  collects 264 with the compiled extension, and 252 pass with 7 skipping in a
+  collects 264 with the compiled extension, and 252 pass with 12 skipping in a
   source checkout without it) and it documented a module that does not exist (`src/dshap/consensus/bft.py`; validator aggregation lives in
   `src/dshap/aggregate.py`). Counts are now per-suite and reproducible.
 - `LockUnavailable` renamed to `LockUnavailableError` for consistency with the
