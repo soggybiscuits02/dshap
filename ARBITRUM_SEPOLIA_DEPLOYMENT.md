@@ -1,9 +1,16 @@
-# dshap on Arbitrum Sepolia — Grant Deployment Package
+# dshap on Arbitrum Sepolia — Deployment Package
+
+> **Status: deployment template.** Every address and transaction hash below is a
+> `<PLACEHOLDER>` until it is filled in from a real run of
+> `scripts/orchestrate_arbitrum_sepolia.py` against a funded burner key. The
+> checked-in document records the shape of the evidence; it is not evidence.
+> This repository has not deployed to a public network with real value, and the
+> contracts are unaudited (see `SECURITY.md`).
 
 This package deploys the `dshap` data provenance and KNN-Shapley valuation
-protocol to Arbitrum Sepolia and runs a full end-to-end settlement lifecycle
-(dataset registration → escrow funding → contributor claims → double-claim
-reversion) in under 60 seconds.
+protocol to Arbitrum Sepolia and walks a full settlement lifecycle end to end:
+dataset registration, escrow funding, contributor claims, and the expected
+reversion of a double claim. Fill in the tables below from your own run.
 
 ## Deployed Contracts (Arbitrum Sepolia, chain ID 421614)
 

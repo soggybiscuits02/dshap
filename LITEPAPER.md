@@ -362,7 +362,7 @@ with `grep`. They are executed by the CI jobs named in the last column.
 
 ```bash
 cargo test --all --release          # Rust core + stylus, 117 test functions
-pytest                              # Python engine: 264 with the built extension (252 pass + 7 skip without it)
+pytest                              # Python engine: 264 with the built extension (252 pass + 12 skip without it)
 cd contracts && forge soldeer install && forge test -vvv --fuzz-runs 10000
 ```
 

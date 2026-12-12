@@ -1,25 +1,53 @@
 # dshap
 
-**Data valuation you can settle on-chain.** `dshap` computes Shapley-value
-attribution for dataset rows — how much each row is worth to a model — and emits
-a canonical, Merkle-committed payout manifest that a contributor can prove
-against and an escrow contract can pay out from.
+[![CI](https://github.com/soggybiscuits02/dshap/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/soggybiscuits02/dshap/actions/workflows/ci.yml)
+[![License: Apache 2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
 
-Three layers, each usable on its own:
+`dshap` computes Shapley-value attribution for dataset rows — how much each row is
+worth to a model — and emits a canonical, Merkle-committed payout manifest that a
+contributor can prove against and an escrow contract can pay out from.
 
-| Layer | Language | What it does |
+The estimator is not the interesting part; the guarantee is. Every number that
+leaves this package is reproducible from committed bytes: same inputs, same
+manifest, same Merkle root, verifiable offline with no trust in the producer.
+
+| Component | Language | Responsibility |
 | :--- | :--- | :--- |
-| `dshap-core` | Rust | Streaming Merkle ingestion, blocked-distance KNN-Shapley kernels, OpenZeppelin-compatible proofs |
-| `dshap-engine` | Python | Job orchestration, estimators (exact / TMC / KNN), manifests, pruning, local HTTP API |
+| `dshap-core` | Rust | Streaming Merkle ingestion, blocked-distance KNN-Shapley kernels, OpenZeppelin-compatible inclusion proofs |
+| `dshap-engine` | Python | Estimators (exact / TMC / KNN), job orchestration, manifests, pruning, local HTTP API |
 | `contracts/` | Solidity | `DatasetRegistry` (bonded challenges), `VerifiableDataEscrow`, `AnonymousClaimEscrow` |
 
-The Python package is pure Python and installs with no toolchain. The Rust
-kernel and the contracts are optional and additive: without them everything
-still works, only slower and without on-chain settlement.
+The Python package is pure Python and installs with no toolchain. The Rust kernel
+and the contracts are optional and additive: without them everything still works,
+only slower and without on-chain settlement.
+
+**Contents** — [Requirements](#requirements) · [Quickstart](#quickstart) ·
+[Command line](#command-line) · [Optional components](#optional-components) ·
+[What is verified](#what-is-verified) · [Operations](#operations) ·
+[Engineering notes](#engineering-notes) · [Performance](#performance) ·
+[Verification](#verification) ·
+[Architecture](#architecture) · [Scope and limitations](#scope-and-limitations) ·
+[Status](#status) · [Documentation](#documentation)
+
+## Requirements
+
+* **Python 3.11+** with NumPy 2.0+. Nothing else is required for the default
+  path.
+* **Rust** (stable) and `maturin` for the compiled KNN kernel — optional.
+* **Foundry** for the contracts, **Nargo** for the zk circuit — optional.
+* Extras: `[api]` for the HTTP server, `[text]` for sentence embeddings,
+  `[tables]` for Arrow input.
+
+`python tools/bootstrap.py --check-only` reports exactly what a machine is
+missing; `python tools/bootstrap.py` installs the pieces it can and runs a smoke
+test.
 
 ## Quickstart
 
 ```bash
+git clone https://github.com/soggybiscuits02/dshap.git
+cd dshap
 pip install -e .          # numpy only; no Rust, no Foundry
 dshap demo                # exact vs Monte Carlo on a synthetic game
 ```
@@ -36,86 +64,180 @@ python examples/01_quickstart.py
 rows valued      : 30
 permutations     : 200
 efficiency error : 1.110e-16
+
 rank        row_id         phi
    1    row-000021      0.0565
-...
+   2    row-000037      0.0530
+   3    row-000012      0.0525
+   4    row-000017      0.0450
+   5    row-000019      0.0450
+   6    row-000029      0.0445
+
 manifest         : /tmp/.../manifest.json
 merkle root      : d605e1e0af1c7d18c27f826237434eddc0762ea5f7f54838b2829e9282e43028
 payout bps total : 10000 (must be 10000)
 ```
 
-From the command line:
+The `efficiency error` line is the invariant, not a statistic: the Shapley values
+must sum to the value of the full coalition, and they do, to `1e-16`. The
+`10000 bps` payout is the same identity expressed in the units the escrow
+contract pays out.
+
+## Command line
 
 ```bash
-# Exact KNN-Shapley over embeddings (needs .npy vectors + labels)
-dshap value knn --data vectors.npy --labels labels.npy --k 10 --manifest out.json
+# Value a dataset. Every estimator writes values, and optionally a manifest.
+dshap value knn   --data vectors.npy --labels labels.npy --k 10 --manifest out.json
+dshap value tmc   --data dataset.csv --label-column label --permutations 200
+dshap value exact --data small.csv   --label-column label        # exhaustive, n <= 16
 
-# Truncated Monte Carlo over a tabular model
-dshap value tmc --data dataset.csv --label-column label --permutations 200
-
-# Anyone can check the artifact, offline, with no trust in the producer
+# Build, check and prove a payout manifest. Verification needs no trust in the
+# producer and no network access.
+dshap manifest build  --values values.json --out out.json
 dshap manifest verify --manifest out.json
-dshap manifest proof  --manifest out.json --index 0
+dshap manifest proof  --manifest out.json --row row-000021
+
+# Maintenance.
+dshap prune       --values values.json --data dataset.csv --out-data kept.csv
+dshap cache stats
+dshap serve       --port 8787 --data-root ./data
 ```
 
-`dshap --help` lists every command; `dshap serve` exposes the same jobs over a
-loopback-only HTTP API (`docs/API.md` for the request schema).
+`dshap --help` lists every command and flag. `--home DIR` (or `$DSHAP_HOME`)
+selects the state directory; the default is `./.dshap`.
 
-## Installing the optional layers
+## Optional components
 
 ```bash
-# Rust KNN kernel, ~8-10x faster on large inputs, byte-identical results
+# Rust KNN kernel: 8-10x faster on large inputs, same numbers
 pip install maturin
 maturin develop --release --manifest-path crates/dshap-python/Cargo.toml
 dshap value knn --data v.npy --labels l.npy --backend rust   # opt in explicitly
+
+# HTTP API
+pip install -e ".[api]"
 
 # Contracts: 10,000-run stateful fuzzing
 cd contracts && forge soldeer install && forge test --fuzz-runs 10000
 ```
 
-One command does the prerequisite check, the extension build and a smoke test:
-`python tools/bootstrap.py` (`--check-only` to just report).
+`--backend rust` never falls back silently: if the extension is missing, the
+request fails instead of quietly computing something else. `rust_backend_available()`
+and `dshap value knn --backend numpy|rust` make the choice explicit.
 
 ## What is verified
 
-Run it yourself; these are the numbers from a clean checkout of this commit.
+Counts below come from CI on this commit. These are the commands CI runs;
+`python tools/bootstrap.py --check-only` reports which prerequisites a machine is
+missing.
 
 | Suite | Command | Result |
 | :--- | :--- | :--- |
-| Python engine | `pytest` | **264 passed** in CI¹, 0 skipped — **78.9%** branch coverage |
+| Python engine | `pytest` | **264 tests**, all passing in CI¹ — **78.9%** branch coverage (gate 75%) |
 | Lint | `ruff check .` | clean |
 | Types | `mypy` (strict) | clean, 28 modules |
-| Rust core | `cargo test --all --release` | 117 `#[test]` functions, efficiency conservation, thread-invariance, RFC 6962 + OpenZeppelin byte vectors |
-| Stylus WASM | `cargo test -p dshap-stylus` | 45 of those tests: BN254/Poseidon parity, Merkle verification, ABI narrowing |
+| Rust core | `cargo test --all --release` | 72 `#[test]` functions: efficiency conservation, thread-invariance, RFC 6962 + OpenZeppelin byte vectors |
+| Stylus WASM | `cargo test -p dshap-stylus` | 45 `#[test]` functions: BN254/Poseidon parity, Merkle verification, ABI narrowing |
 | Solidity | `forge test --fuzz-runs 10000` | 97 test functions: stateful invariants, reentrancy, double-claim, fee-on-transfer tokens, bonded-challenge lifecycle |
 
-¹ In a source checkout without the compiled extension, `pytest` collects 264
-tests, of which 252 pass and 7 skip: those 7 are the cross-backend parity tests,
-which need `maturin develop` (CI builds the wheel first, so all 264 run there).
+¹ A source checkout that has not run `maturin develop` collects the same 264
+tests and skips 12: seven cross-backend parity tests and five that drive the
+Bittensor hook through the compiled kernel. CI builds the wheel first, so
+nothing is skipped there.
 
-The Rust and Solidity suites run in CI (`rust-core-and-invariants`,
-`stylus-wasm`, `solidity-foundry-invariants`) rather than here: counts are of
-declared tests, not a local run. Python coverage is gated at 75% in CI so an
-untested module cannot land silently.
+The full protocol runs in one command, including the Rust and Solidity suites:
 
-## How the numbers hold up
+```bash
+python tools/bootstrap.py
+docker build -t dshap:verify . && docker run --rm -v "$(pwd)":/workspace -w /workspace dshap:verify
+```
 
-Four findings from building this, each with a regression test.
+Rust, Stylus and Solidity run in CI (`rust-core-and-invariants`, `stylus-wasm`,
+`solidity-foundry-invariants`); the counts are of declared tests, not a local
+run. Python coverage is gated at 75% so an untested module cannot land silently.
 
-**1. Conserving the total does not mean distributing it correctly.** A
+## Operations
+
+### State and concurrency
+
+Every job runs under a state directory (`--home`, `$DSHAP_HOME`, or `./.dshap`).
+One state directory supports **one writer at a time**: a cross-process advisory
+lock ([`src/dshap/lock.py`](src/dshap/lock.py)) serialises execution, and a
+second process gets `LockUnavailableError` — HTTP `409` on the API — immediately
+rather than blocking or corrupting the store. Point replicas at separate state
+directories instead of sharing one over a network filesystem.
+
+### Resource budgets
+
+Jobs are rejected before they allocate:
+
+| Variable | Default | Meaning |
+| :--- | :--- | :--- |
+| `DSHAP_MAX_ROWS` | `1000000` | Row cap per job |
+| `DSHAP_MAX_MEMORY` | 60% of physical RAM | Byte budget for a job's projected footprint |
+| `DSHAP_GIT_SHA` | `unknown` | Build identity recorded into manifests |
+
+Exceeding a budget raises `AdmissionError` with the estimate and the limit, so a
+scheduler can surface it before anything is written.
+
+### HTTP API
+
+`dshap serve` binds `127.0.0.1:8787` by default and is loopback-only by intent.
+It refuses to bind a non-loopback address unless a bearer token is supplied
+(`--token` or `$DSHAP_AUTH_TOKEN`); `--data-root` confines which files the API may
+read. Request bodies are capped at 1 MiB and rejected while streaming, job
+payloads are validated against the same schema as the CLI, and cancellation is
+cooperative.
+
+Terminate TLS and handle rate limiting at a reverse proxy in front of it; the
+server itself implements authentication and input containment, not traffic
+shaping. The request schema is in [`docs/API.md`](docs/API.md).
+
+### Reproducibility and release
+
+A tag (`v*`) triggers `publish.yml`, which re-runs lint, types and tests on the
+tagged commit before publishing with PyPI trusted publishing (OIDC — no tokens
+are stored in this repository). PyPI uploads are immutable, so the cheap gates
+run first. PyPI receives Linux wheels; macOS and Windows build the optional
+extension from source or take the wheels attached to the GitHub release.
+
+The version is hand-edited in three places (`pyproject.toml`, the Cargo
+workspace, `CHANGELOG.md`) and checked by `tests/test_release_metadata.py` before
+a tag can exist. The procedure is in [`docs/RELEASING.md`](docs/RELEASING.md);
+`./scripts/release.sh v0.1.0` drives it.
+
+### On-chain deployment
+
+The contracts are **pre-1.0 and unaudited**. Do not deposit real value.
+
+[`ARBITRUM_SEPOLIA_DEPLOYMENT.md`](ARBITRUM_SEPOLIA_DEPLOYMENT.md) is the
+deployment checklist for a full lifecycle run (registration → funding → claims →
+double-claim reversion). Its address and transaction fields are placeholders
+until filled from a real run;
+`scripts/orchestrate_arbitrum_sepolia.py` drives that run with a burner key from
+the environment, and `BENCHMARKS.md` quotes `gasUsed` from the resulting
+receipts in `benchmarks/artifacts/`.
+
+## Engineering notes
+
+Five defects found while building this, each now pinned by a regression test.
+They are recorded because each was invisible to the metric being watched at the
+time.
+
+**1. Conserving the total is not the same as distributing it correctly.** A
 Quickselect-Abel "tail factorization" sorted only the top *L* neighbours and
 spread the residual uniformly. It reproduced efficiency exactly
-($\sum\phi = \nu_{\text{full}}$ to $10^{-16}$) and still produced **141%-333%**
-relative $L^2$ error on individual payouts with top-1% ranking overlap near
-**0.57**. It is kept only as a named parameter and
-`scripts/bench_frontier_accuracy.py` reproduces the negative result; the
+($\sum\phi = \nu_{\text{full}}$ to $10^{-16}$) and still produced **141%–333%**
+relative $L^2$ error on individual payouts, with top-1% ranking overlap near
+**0.57**. It survives only as a named experimental parameter;
+`scripts/bench_frontier_accuracy.py` reproduces the negative result, and the
 documented API cannot reach it.
 
 **2. A parallel kernel leaked state between queries.** `rayon::map_init` reuses
-per-thread scratch across items, and the per-query accumulator was never
-cleared. On 4,000×400×64d, $\sum\phi$ came out as **5.05 / 2.50 / 0.795** at
-1 / 2 / 4 threads instead of **0.195**. The tests all ran one query per batch,
-so nothing caught it. Both branches now zero the accumulator per query, pinned by
+per-thread scratch across items, and the per-query accumulator was never cleared.
+On 4,000×400×64d, $\sum\phi$ came out as **5.05 / 2.50 / 0.795** at 1 / 2 / 4
+threads instead of **0.195**. Every test ran one query per batch, so nothing
+caught it. Both branches now zero the accumulator per query, pinned by
 `multi_query_results_do_not_depend_on_batch_size`.
 
 **3. Proofs must match the chain byte for byte.** The bridge implements
@@ -125,17 +247,25 @@ sorted-pair hashing, pinned against Solidity-computed constants in
 `test_oz_merkle_leaf_encoding` / `test_oz_merkle_root_encoding`. A one-byte
 disagreement here is not a rounding error; it is a claim that reverts on-chain.
 
-**4. Clearing reused scratch space is only half the invariant.** `rayon`
-scratch buffers are sized for the full training set, but the Sybil path plays a
-smaller game over the deduplicated rows and reuses those buffers for every
-query. The keys were repacked for the smaller game and then the *whole* buffer
-was sorted, so leftover keys from the previous query were pulled into the current
-one: an index appeared twice, `sum(phi)` stayed plausible while every payout
-collapsed onto one row (`phi = [1.0, 0, 0, 0]` against `nu_full = 0.5`), and on
-the parity fixture correct values were scattered onto the wrong rows with the
-total intact. Every read and sort is now confined to `keys[..n_unique]`, pinned
-by `abel_kernel_ignores_reused_buffer_tail`, which drives the kernel through
+**4. Clearing reused scratch is only half the invariant.** The Sybil path hands
+the kernel buffers sized for the full training set, then plays a smaller game
+over the deduplicated rows and reuses those buffers for every query. The keys
+were repacked for the smaller game and then the *whole* buffer was sorted, so
+leftover keys from the previous query were pulled into the current one: an index
+appeared twice, `sum(phi)` stayed plausible while every payout collapsed onto one
+row (`phi = [1.0, 0, 0, 0]` against `nu_full = 0.5`), and on the parity fixture
+correct values were scattered onto the wrong rows with the total intact. Every
+read and sort is now confined to `keys[..n_unique]`, pinned by
+`abel_kernel_ignores_reused_buffer_tail`, which drives the kernel through
 deliberately dirtied oversized buffers.
+
+**5. An off-by-one in the recurrence stranded ~11% of the value.** The Abel
+kernel multiplied the difference between sorted positions `p` and `p + 1` by
+`ratio[p + 1]` instead of `ratio[p]`, so payouts summed to `0.8212` against a
+reported `nu_full` of `0.92`; with nothing deduplicated it also read one element
+past the end of the ratio vector. Three fixtures cover it now. The original test
+missed it because its `k = 3` fixture makes the two indices arithmetically
+indistinguishable (`min(3,1)/1/3 == min(3,2)/2/3`).
 
 ## Performance
 
@@ -149,7 +279,7 @@ Ratios are stable; absolute times depend on the machine.
 | Streaming Merkle ingest | 10⁶ rows (92.5 MB) | 1.390 s | 0.137 s | **10.1×** |
 
 Ingestion is I/O-bound and swings between roughly 3.7× and 10.1× with page-cache
-state. See [`BENCHMARKS.md`](BENCHMARKS.md) for gas profiles.
+state. [`BENCHMARKS.md`](BENCHMARKS.md) carries the gas profiles.
 
 ## Architecture
 
@@ -165,6 +295,7 @@ Layer 2  Python engine (src/dshap) + PyO3 (crates/dshap-python)
 ├── exact.py, tmc.py       exhaustive oracle (n <= 16), truncated Monte Carlo
 ├── aggregate.py           alpha-trimmed mean across validators, Hamilton bps settlement
 ├── manifest.py            canonical bytes, Merkle root, offline verification
+├── ingest/                CSV, Hugging Face and streaming ingestion with row hashes
 ├── jobs.py, lock.py       job store, admission control, cross-process exclusive lock
 └── api.py                 loopback API: bounded bodies, path containment, cancellation
 
@@ -179,6 +310,12 @@ crates/dshap-stylus   Rust WASM: verify_rfc6962_proof, apportion_hamilton_bps,
                       poseidon2_hash, verify_single_contribution
 ```
 
+[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) covers module boundaries and data
+flow in prose. The module map below is generated from this repository by
+[gitdiagram](https://gitdiagram.com/soggybiscuits02/dshap):
+
+[![Architecture diagram of soggybiscuits02/dshap](https://gitdiagram.com/soggybiscuits02/dshap/diagram.png)](https://gitdiagram.com/soggybiscuits02/dshap?utm_source=readme&utm_medium=picture)
+
 ## Verification
 
 ```bash
@@ -190,37 +327,39 @@ cd contracts && forge soldeer install && forge test -vvv --fuzz-runs 10000
 python scripts/gen_poseidon_solidity.py --check   # measured gas baselines, never hand-edited
 ```
 
-Live Arbitrum Sepolia runs use `scripts/orchestrate_arbitrum_sepolia.py` with a
-burner key from the environment; raw receipts land in `benchmarks/artifacts/`
-and `BENCHMARKS.md` quotes `gasUsed` from those files.
-
 ## Scope and limitations
 
 * **Task fit.** KNN-Shapley scores marginal utility against a labeled, scored or
   preference-annotated validation set. For unlabeled web-scrape data, pair it
-  with a domain quality scorer — see `examples/bittensor_validator_hook.py`.
+  with a domain quality scorer — see `examples/bittensor_validator_hook.py`,
+  which requires the compiled extension, and
+  `examples/03_text_embeddings_knn.py`.
 * **Challenge governance.** `registerDataset` enforces a payable bond and a
   timelocked challenge window; disputes are adjudicated by a configurable
   `disputeResolver` (default: the owner). This is a timelock plus
   skin-in-the-game gate, not a decentralized court.
-* **Unaudited.** The contracts are pre-1.0 and have not been audited. Do not
-  deposit real value. See [`SECURITY.md`](SECURITY.md).
+* **Unaudited.** The contracts are pre-1.0 and have not been audited. See
+  [`SECURITY.md`](SECURITY.md) for the threat model and reporting process.
 * **Trusted verifier.** `ZkVerifiableDataEscrow` trusts its `IUltraVerifier`; a
   verifier that always returns `true` reduces the contract to the parent escrow.
   The Noir circuit lives at `zk/shapley_derivation/src/main.nr` with a Rust
   witness generator in `crates/dshap-core/src/zk.rs`.
-* **Embedding space.** Exact KNN-Shapley sees representation space. Paraphrased
-  duplicates, or embeddings from an untrusted client, can slip past the $L_2$
-  norm window in first-seen deduplication.
+* **Sybil resistance is geometric.** First-seen deduplication compares $L_2$
+  distance in embedding space, so paraphrased duplicates, or embeddings from an
+  untrusted client, can slip past the norm window. See
+  [`docs/SECURITY.md`](docs/SECURITY.md) §14.
+* **Not a privacy system.** Contributing a row means hashing it into a public
+  Merkle tree; `AnonymousClaimEscrow` anonymises the *claim*, not the data.
 
 ## Status
 
-Pre-1.0 (`0.1.0`). While the version is `0.x`, the `dshap` Python package's
-public surface — the CLI commands, `JobSpec`/`run_job`, and the manifest schema —
-may change in a minor release; [`CHANGELOG.md`](CHANGELOG.md) records every
-break. The **manifest schema and the contract ABIs are the stable interface**:
-manifests written today stay verifiable, and deployed escrows keep working,
-because changing either would strand funds.
+Pre-1.0 (`0.1.0`). While the version is `0.x`, the `dshap` Python public
+surface — CLI commands, `JobSpec`/`run_job`, helper signatures — may change in a
+minor release; [`CHANGELOG.md`](CHANGELOG.md) records every break.
+
+Two things are treated as stable even pre-1.0, because changing them would strand
+funds or invalidate artifacts: **the manifest schema** and **the contract ABIs**.
+Manifests written today stay verifiable, and deployed escrows keep working.
 
 ## Documentation
 
@@ -232,11 +371,19 @@ because changing either would strand funds.
 | [`docs/SECURITY.md`](docs/SECURITY.md) | Threat model and hardening rules |
 | [`SECURITY.md`](SECURITY.md) | How to report a vulnerability |
 | [`docs/API.md`](docs/API.md) | HTTP API schema |
+| [`docs/RELEASING.md`](docs/RELEASING.md) | Tag → verify → publish, and what each artifact is |
+| [`BENCHMARKS.md`](BENCHMARKS.md) | Throughput and measured gas costs |
 | [`docs/PRIOR_ART.md`](docs/PRIOR_ART.md) | What this builds on, and what it does not claim |
+| [`LITEPAPER.md`](LITEPAPER.md) | Protocol design and economics |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | Development setup and the bar for a PR |
 | [`CHANGELOG.md`](CHANGELOG.md) | What changed, and why |
 
-[![Architecture diagram of soggybiscuits02/dshap](https://gitdiagram.com/soggybiscuits02/dshap/diagram.png)](https://gitdiagram.com/soggybiscuits02/dshap?utm_source=readme&utm_medium=picture)
+## Contributing
+
+`CONTRIBUTING.md` covers the loop: `uv sync --frozen --extra api`, the same
+gates CI runs, and the rule that a bug fix lands with the regression test that
+fails without it. Security reports go through [`SECURITY.md`](SECURITY.md), not
+the issue tracker.
 
 ## License
 

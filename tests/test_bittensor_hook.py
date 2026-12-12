@@ -19,9 +19,28 @@ from pathlib import Path
 # Make the examples directory importable for the hook under test.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "examples"))
 
-import dshap_python as dshap
 import numpy as np
-from bittensor_validator_hook import DshapBittensorScorer, MinerSubmission
+import pytest
+
+# This module drives the compiled kernel end to end, and so does the hook under
+# test. A source checkout that has not run `maturin develop` must skip these
+# tests rather than fail collection -- otherwise a plain `pytest` in a fresh
+# clone looks broken. CI builds the wheel first, so the guard never fires there.
+try:  # pragma: no cover - the extension is always present in CI
+    import dshap_python as dshap
+    from bittensor_validator_hook import DshapBittensorScorer, MinerSubmission
+except ImportError:  # pragma: no cover - exercised by a plain source checkout
+    dshap = None
+    DshapBittensorScorer = None
+    MinerSubmission = None
+    _EXTENSION_MISSING = True
+else:
+    _EXTENSION_MISSING = False
+
+pytestmark = pytest.mark.skipif(
+    _EXTENSION_MISSING,
+    reason="compiled dshap_python extension not installed; run `maturin develop`",
+)
 
 
 def _write_jsonl(path: Path, rows: list[str]) -> None:
