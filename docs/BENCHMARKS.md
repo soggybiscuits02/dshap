@@ -48,3 +48,88 @@ Harness: `crates/dshap-core/examples/bench_real.rs`.
 - The baseline is `main` at the time of the run. Once this change merges, the
   job compares the merged code against itself, so re-run it against the
   pre-merge commit to reproduce this table.
+
+## Downstream data curation: poison, Sybil clones, and pruning
+
+Script: `scripts/bench_data_curation.py`. Five seeds. Each seed draws a new split,
+new label flips, and new clones. Reproduce with
+`python scripts/bench_data_curation.py --model {logistic,hist_gbm,knn}`.
+
+**Data and perturbations.** Base rows are the real ggplot2 `diamonds` table
+(same provenance as the real-data kernel benchmark above). Per seed:
+
+- 4,000 training rows, 1,000 clean validation rows (valuation queries), 5,000
+  clean test rows.
+- **Label flips:** 20% of the training rows (800) receive a different, uniformly
+  random cut label.
+- **Sybil clones:** 1,000 exact copies (features and label) of random training
+  rows, appended after the originals. Clones are 20% of the final 5,000 rows.
+- Valuation: exact KNN-Shapley, K = 5, `sybil_epsilon = 0` (exact duplicates
+  removed), numpy backend, float64. The efficiency residual is at most 5e-16 on
+  every seed.
+
+**Pruning:** keep the top fraction of rows under each ranking, retrain, score on
+the clean test set. Centroid = keep rows nearest their labelled class centroid.
+
+### Detection (mean ± std over 5 seeds)
+
+| metric | value | target from proposal |
+|---|---:|---|
+| AUROC, flip vs −φ (original rows) | 0.875 ± 0.005 | — |
+| precision of the lowest-φ K rows (K = #flips) | 0.628 ± 0.014 | — |
+| precision of φ < 0 | 0.486 ± 0.010 | > 90% — **not met** |
+| recall of flips within φ < 0 | 0.798 ± 0.009 | — |
+| clone rows with φ = 0.0 exactly | 1.000 ± 0.000 | exactly 0 — **met** |
+
+Negative φ catches most flips (recall 0.80), but only about half of the rows it
+flags are flips. The >90% precision target is not reached on this data.
+
+### Downstream test accuracy (mean ± std over 5 seeds)
+
+| downstream model | kept | dshap (top φ) | random | centroid |
+|---|---:|---:|---:|---:|
+| logistic regression | 60% | 0.622 ± 0.006 | 0.627 ± 0.010 | 0.589 ± 0.008 |
+| logistic regression | 100% (raw) | 0.637 ± 0.011 | 0.637 ± 0.011 | 0.637 ± 0.011 |
+| gradient-boosted trees | 60% | 0.705 ± 0.003 | 0.679 ± 0.010 | 0.606 ± 0.007 |
+| gradient-boosted trees | 100% (raw) | 0.702 ± 0.006 | 0.702 ± 0.006 | 0.702 ± 0.006 |
+| k-NN, k = 15 | 60% | 0.631 ± 0.004 | 0.604 ± 0.007 | 0.568 ± 0.011 |
+| k-NN, k = 15 | 100% (raw) | 0.607 ± 0.008 | 0.607 ± 0.008 | 0.607 ± 0.008 |
+
+Clean reference (no flips, no clones, all 4,000 rows): logistic 0.643,
+gradient-boosted 0.742, k-NN 0.641.
+
+**Top 60% minus raw 100%, per downstream model, and seed count:**
+
+| downstream model | difference (mean ± std) | top 60% wins on |
+|---|---:|---:|
+| logistic regression | −0.015 ± 0.008 | 1 of 5 seeds |
+| gradient-boosted trees | +0.003 ± 0.006 | 3 of 5 seeds |
+| k-NN, k = 15 | +0.023 ± 0.007 | 5 of 5 seeds |
+
+Dropping φ < 0 rows (inverse dshap): logistic 0.626, gradient-boosted 0.708,
+k-NN 0.631.
+
+### What this supports, and what it does not
+
+- **The pruning-crossover claim is not supported in general.** Top-60% by dshap
+  beats the raw 100% only under k-NN, and not under logistic regression. Under
+  gradient-boosted trees the difference is within seed noise.
+- **The k-NN result is in-family.** The valuation uses a k-NN utility with K = 5,
+  and the k-NN downstream model is close to that utility. This is the most
+  favourable setting for dshap and should not be read as evidence for other
+  learners.
+- **Why the poison matters less than expected.** Flipping 20% of labels costs
+  the logistic model under one point (0.643 clean vs 0.637 raw). Gradient-boosted
+  trees lose about four points (0.742 vs 0.702). There is room to recover for the
+  latter, but dshap top-60% recovers almost none of it (0.705), while random
+  top-60% reaches 0.679.
+- Centroid-distance filtering is the worst ranking on every model. It removes
+  rows far from their class centre, which tends to remove the hard but
+  correctly labelled examples the classifier needs.
+- The valuation time is about 0.56 s for N = 4,000 + 1,000 clones and 1,000
+  queries on the numpy backend. This is not the "milliseconds" figure from the
+  proposal. The Rust backend would be faster, but that path is not used here.
+
+The benchmark is a single data set, a single corruption model (uniform label
+flips and exact clones), and five seeds. It does not establish a general claim
+about curation value.
