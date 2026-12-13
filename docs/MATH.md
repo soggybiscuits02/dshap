@@ -151,6 +151,36 @@ with `nu(()) = 0` stated rather than inferred. The reported efficiency residual 
 `|sum(phi) - nu_full|`. It is computed, not assumed: a hardcoded `0.0` would be a
 claim about correctness rather than evidence of it.
 
+### Multi-query aggregation
+
+Let $\phi_{i,j}$ denote the per-query KNN-Shapley value of training row $i$
+for validation query $j \in \{1, \dots, M\}$, and $\nu_j$ the corresponding
+per-query utility. The batch value under uniform averaging is
+
+$$
+\phi_i = \frac{1}{M} \sum_{j=1}^{M} \phi_{i,j}.
+$$
+
+Deduplication is query-independent: the first-seen unique mask depends only on
+the training embeddings, so every query is evaluated over the same set
+$D_{\text{unique}}$. Clones receive $0$ in every query. Efficiency then holds per
+query,
+
+$$
+\sum_{i=1}^{N} \phi_{i,j} = \nu_j(D_{\text{unique}}),
+$$
+
+and therefore globally across uniform $Q$:
+
+$$
+\sum_{i=1}^{N} \phi_i = \frac{1}{M} \sum_{j=1}^{M} \nu_j(D_{\text{unique}}) = \nu(D_{\text{unique}}) = \texttt{nu\_full}.
+$$
+
+Non-uniform query weighting $w_j \ge 0$ with $\sum_j w_j = 1$ follows from the
+same linearity: $\phi_i^{w} = \sum_j w_j \phi_{i,j}$ satisfies
+$\sum_i \phi_i^{w} = \sum_j w_j \nu_j(D_{\text{unique}})$. This is mathematically
+supported but **not implemented**; it is reserved for a future release.
+
 ### Declared variants
 
 Implemented: unweighted KNN classification, uniform vote, utility normalised by
