@@ -351,6 +351,19 @@ python scripts/gen_poseidon_solidity.py --check   # measured gas baselines, neve
 * **Not a privacy system.** Contributing a row means hashing it into a public
   Merkle tree; `AnonymousClaimEscrow` anonymises the *claim*, not the data.
 
+### Validation set as economic objective
+
+KNN-Shapley computes marginal utility strictly relative to the validation
+queries $Q = \{(x_q, y_q)\}_{q=1}^{M}$, under uniform $1/M$ query averaging.
+Per query, a training row $x_i$ at rank $\alpha(i)$ receives a contribution
+whose step size decays as $1/\max(i, K)$. Rows within the top-$K$ neighbourhood
+($\alpha(i) \le K$) of a validation point carry the largest payouts for that
+point; rows far beyond it receive contributions that vanish as $1/i$. Rare or
+out-of-distribution training data is therefore rewarded only if the validation
+benchmark actively probes those edge-case regions. Data buyers and subnet
+validators determine market incentives through their curation of $Q$; the
+valuation engine is neutral with respect to what $Q$ contains.
+
 ## Status
 
 Pre-1.0 (`0.3.0`). While the version is `0.x`, the `dshap` Python public
