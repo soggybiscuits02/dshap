@@ -24,9 +24,20 @@ ABIs**.
   proportional to each query's mean distance to its `k` nearest other queries.
   On the 95/5 real-data check it raised rare-manifold payout only 1.25× (target
   was 4–8×). See `docs/BENCHMARKS.md`.
+- `dshap.knn.compute_training_scarcity_weights(x_val, x_train, k=10, power=2.0)`:
+  query weights proportional to (mean distance to the `k` nearest training rows)
+  raised to `power`. On the same check it raised rare-manifold payout 1.71×
+  (1.27–2.05 across seeds). Target was 4–8×, so not met.
 
 ### Changed
 
+- Exact KNN-Shapley reduction is now deterministic. Rayon's `reduce` over queries
+  is replaced by fixed blocks of 32 query indices, summed in index order. Output
+  is bit-identical across repeated runs and across thread counts. Measured in CI:
+  head run-to-run checksums match at N = 10k, 25k and 52,940. The experimental
+  `frontier_l` mode is still non-deterministic. Batches of 32 or more are rounded
+  down to a multiple of 32, so the reported `query_batch_size` can be smaller than
+  requested. See `docs/BENCHMARKS.md`.
 - Rust KNN-Shapley kernel: the per-query packed-key sort is now a stable LSD
   radix sort on the f32 distance bits (`radix_sort_packed_keys`), instead of
   `sort_unstable` on the full u64 key. The resulting permutation is identical,
