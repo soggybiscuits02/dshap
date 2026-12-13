@@ -12,6 +12,19 @@ ABIs**.
 
 ## [Unreleased]
 
+### Added
+
+- `knn_shapley(..., query_weights=...)` (Python), `knn_shapley_weighted` (Rust),
+  and a `query_weights` argument on the PyO3 `knn_shapley_py`. Per-query weights
+  $w_q \ge 0$ with $\sum_q w_q = 1$ give $\sum_i \phi_i = \sum_q w_q \nu_q(D_{\text{unique}})$.
+  `None` keeps the uniform path unchanged. Weighted Rust calls run one query at a
+  time, so they are slower than the batched uniform path. The Rust path was not
+  compiled in the authoring sandbox; CI is the first compile.
+- `dshap.knn.compute_inverse_density_weights(x_val, k)`: query weights
+  proportional to each query's mean distance to its `k` nearest other queries.
+  On the 95/5 real-data check it raised rare-manifold payout only 1.25× (target
+  was 4–8×). See `docs/BENCHMARKS.md`.
+
 ### Changed
 
 - Rust KNN-Shapley kernel: the per-query packed-key sort is now a stable LSD

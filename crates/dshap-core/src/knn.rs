@@ -1136,6 +1136,145 @@ fn small_rng(seed: u64) -> SmallRng {
     SmallRng::new(seed)
 }
 
+/// Validate a query-weight vector: one finite, non-negative weight per query,
+/// summing to 1 within `1e-9`.
+pub fn validate_query_weights(weights: &[f64], m: usize) -> Result<()> {
+    if weights.len() != m {
+        return Err(DshapCoreError::Knn(format!(
+            "query_weights has {} entries but there are {m} queries",
+            weights.len()
+        )));
+    }
+    if let Some(bad) = weights.iter().find(|w| !w.is_finite() || **w < 0.0) {
+        return Err(DshapCoreError::Knn(format!(
+            "query_weights must be finite and >= 0, got {bad}"
+        )));
+    }
+    let total: f64 = weights.iter().sum();
+    if (total - 1.0).abs() > 1e-9 {
+        return Err(DshapCoreError::Knn(format!(
+            "query_weights must sum to 1, got {total}"
+        )));
+    }
+    Ok(())
+}
+
+/// Query-weighted exact KNN-Shapley.
+///
+/// Computes `phi = sum_q w_q * phi_q`, where `phi_q` is the exact single-query
+/// KNN-Shapley vector for query `q`. Each `phi_q` is efficient for `nu_q`, so
+/// `sum_i phi_i = sum_q w_q * nu_q(D_unique)`, which is what `nu_full` reports.
+///
+/// `query_weights = None` delegates to [`knn_shapley_with_utility`] unchanged,
+/// so the uniform batched path keeps its exact arithmetic.
+///
+/// Performance: the weighted path runs the kernel once per query with non-zero
+/// weight and does not batch queries together, so it is slower than the
+/// uniform path. Weights cannot be combined with `max_queries` subsampling.
+#[allow(clippy::too_many_arguments)]
+pub fn knn_shapley_weighted(
+    train: &[f64],
+    train_targets: &[f64],
+    n: usize,
+    dim: usize,
+    queries: &[f64],
+    query_targets: &[f64],
+    m: usize,
+    query_dim: usize,
+    k: usize,
+    query_batch_size: Option<usize>,
+    max_queries: Option<usize>,
+    seed: u64,
+    kernel: UtilityKernel,
+    sybil_epsilon: Option<f64>,
+    frontier_l: Option<usize>,
+    score_clamp: Option<f64>,
+    query_weights: Option<&[f64]>,
+) -> Result<KNNShapleyResult> {
+    let Some(weights) = query_weights else {
+        return knn_shapley_with_utility(
+            train,
+            train_targets,
+            n,
+            dim,
+            queries,
+            query_targets,
+            m,
+            query_dim,
+            k,
+            query_batch_size,
+            max_queries,
+            seed,
+            kernel,
+            sybil_epsilon,
+            frontier_l,
+            score_clamp,
+        );
+    };
+    validate_query_weights(weights, m)?;
+    if max_queries.is_some_and(|q| q < m) {
+        return Err(DshapCoreError::Knn(
+            "query_weights cannot be combined with max_queries subsampling".to_string(),
+        ));
+    }
+    if queries.len() != m * query_dim {
+        return Err(DshapCoreError::Knn(format!(
+            "queries has {} elements but expected {}",
+            queries.len(),
+            m * query_dim
+        )));
+    }
+
+    let mut phi = vec![0.0f64; n];
+    let mut nu_full = 0.0f64;
+    let mut peak = 0usize;
+    let mut branch: Option<String> = None;
+    for (q, &w) in weights.iter().enumerate() {
+        if w == 0.0 {
+            continue;
+        }
+        let r = knn_shapley_with_utility(
+            train,
+            train_targets,
+            n,
+            dim,
+            &queries[q * query_dim..(q + 1) * query_dim],
+            &query_targets[q..q + 1],
+            1,
+            query_dim,
+            k,
+            Some(1),
+            None,
+            seed,
+            kernel,
+            sybil_epsilon,
+            frontier_l,
+            None,
+        )?;
+        for (acc, v) in phi.iter_mut().zip(r.phi.iter()) {
+            *acc += w * *v;
+        }
+        nu_full += w * r.nu_full;
+        peak = peak.max(r.estimated_peak_bytes);
+        if branch.is_none() {
+            branch = Some(r.branch);
+        }
+    }
+
+    apply_score_clamp(&phi, score_clamp)?;
+    Ok(KNNShapleyResult {
+        phi,
+        n,
+        n_queries: m,
+        k,
+        query_batch_size: 1,
+        estimated_peak_bytes: peak,
+        branch: branch.unwrap_or_default(),
+        nu_full,
+        kernel: kernel.name().to_string(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1823,5 +1962,73 @@ mod tests {
         let phi = vec![1.0, f64::NAN, 2.0];
         let err = apply_score_clamp(&phi, None).expect_err("NaN must be rejected");
         assert!(format!("{err}").contains("non-finite"));
+    }
+}
+
+
+#[cfg(test)]
+mod query_weight_tests {
+    use super::*;
+
+    fn fixture() -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
+        // 12 rows, 2 features, 4 queries, 3 classes.
+        let train: Vec<f64> = (0..12)
+            .flat_map(|i| {
+                let t = i as f64;
+                [(t * 0.37).sin() * 3.0, (t * 0.91).cos() * 2.0]
+            })
+            .collect();
+        let train_y: Vec<f64> = (0..12).map(|i| (i % 3) as f64).collect();
+        let queries = vec![0.1, 0.2, -1.0, 0.5, 2.0, -0.3, 0.7, 1.4];
+        let query_y = vec![0.0, 1.0, 2.0, 0.0];
+        (train, train_y, queries, query_y)
+    }
+
+    #[test]
+    fn uniform_weights_match_unweighted() {
+        let (train, train_y, queries, query_y) = fixture();
+        let base = knn_shapley_with_utility(
+            &train, &train_y, 12, 2, &queries, &query_y, 4, 2, 3, None, None, 0,
+            UtilityKernel::DiscreteMatch, None, None, None,
+        )
+        .unwrap();
+        let w = vec![0.25f64; 4];
+        let weighted = knn_shapley_weighted(
+            &train, &train_y, 12, 2, &queries, &query_y, 4, 2, 3, None, None, 0,
+            UtilityKernel::DiscreteMatch, None, None, None, Some(&w[..]),
+        )
+        .unwrap();
+        for (a, b) in base.phi.iter().zip(weighted.phi.iter()) {
+            assert!((a - b).abs() < 1e-12);
+        }
+        assert!((base.nu_full - weighted.nu_full).abs() < 1e-12);
+    }
+
+    #[test]
+    fn weighted_efficiency_holds() {
+        let (train, train_y, queries, query_y) = fixture();
+        let w = vec![0.1f64, 0.6, 0.0, 0.3];
+        let r = knn_shapley_weighted(
+            &train, &train_y, 12, 2, &queries, &query_y, 4, 2, 3, None, None, 0,
+            UtilityKernel::DiscreteMatch, None, None, None, Some(&w[..]),
+        )
+        .unwrap();
+        let sum: f64 = r.phi.iter().sum();
+        assert!((sum - r.nu_full).abs() < 1e-12);
+    }
+
+    #[test]
+    fn rejects_bad_weights() {
+        let (train, train_y, queries, query_y) = fixture();
+        let call = |w: &[f64]| {
+            knn_shapley_weighted(
+                &train, &train_y, 12, 2, &queries, &query_y, 4, 2, 3, None, None, 0,
+                UtilityKernel::DiscreteMatch, None, None, None, Some(w),
+            )
+        };
+        assert!(call(&[0.5f64, 0.5, 0.5, 0.5][..]).is_err()); // sums to 2
+        assert!(call(&[1.5f64, -0.5, 0.0, 0.0][..]).is_err()); // negative
+        assert!(call(&[0.5f64, 0.5, 0.0][..]).is_err()); // wrong length
+        assert!(call(&[f64::NAN, 0.0, 0.0, 1.0][..]).is_err());
     }
 }

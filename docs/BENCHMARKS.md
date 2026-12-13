@@ -133,3 +133,38 @@ k-NN 0.631.
 The benchmark is a single data set, a single corruption model (uniform label
 flips and exact clones), and five seeds. It does not establish a general claim
 about curation value.
+
+## Query weighting under 95/5 validation imbalance
+
+Script: `scripts/bench_query_weighting.py`. Five seeds, numpy backend, float64,
+K = 5. Data: the same real ggplot2 `diamonds` table as the sections above, with no
+injected perturbations. Rare manifold: the largest 5% of diamonds by carat in the
+training pool. Validation set: 950 common-manifold queries and 50 rare-manifold
+queries, so 5% of queries are rare. Payout share = share of `sum(phi)` on rare
+training rows.
+
+| weighting | rare-manifold payout share (mean ± std, 5 seeds) | rare-query weight share | ratio vs uniform |
+|---|---:|---:|---:|
+| uniform 1/M | 4.07% ± 0.41 | 5.0% | 1 |
+| inverse-density | 5.11% ± 0.71 | 7.7% | 1.25× ± 0.07 |
+
+**Acceptance check.**
+- Uniform gives the rare manifold under 5% of total payout: **met** (4.07% mean;
+  per seed 3.4%–4.7%).
+- Inverse-density raises rare-manifold payout 4×–8×: **not met**. The measured
+  ratio is 1.16×–1.34× across seeds. Inverse-density weights as defined here give
+  the 50 rare queries about 1.5× their uniform query weight. Their mean distance
+  to other validation queries is not much larger than the common queries', so the
+  weighting has little to act on.
+- Efficiency, Σφ = ν_w(D) against a brute-force ν_w: **met**. Maximum residual
+  3.3e-16 across all seeds.
+
+What this shows: the weighted efficiency identity holds. The claim that
+within-query isolation weighting recovers a rare manifold 4–8× is not supported on
+this data. A stronger effect would need weights based on training density near each
+query. That is a different method and is not implemented here.
+
+Ties: the diamonds table has 436 exact duplicate feature rows in the training pool.
+The brute-force check uses the kernel's tie rule (row index). An earlier version of
+the check used `argpartition` and reported residuals up to 3e-4. That came from the
+check's tie handling, not the kernel. See `docs/MATH.md`.

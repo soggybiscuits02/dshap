@@ -176,10 +176,27 @@ $$
 \sum_{i=1}^{N} \phi_i = \frac{1}{M} \sum_{j=1}^{M} \nu_j(D_{\text{unique}}) = \nu(D_{\text{unique}}) = \texttt{nu\_full}.
 $$
 
-Non-uniform query weighting $w_j \ge 0$ with $\sum_j w_j = 1$ follows from the
-same linearity: $\phi_i^{w} = \sum_j w_j \phi_{i,j}$ satisfies
-$\sum_i \phi_i^{w} = \sum_j w_j \nu_j(D_{\text{unique}})$. This is mathematically
-supported but **not implemented**; it is reserved for a future release.
+**Query weighting.** `knn_shapley(..., query_weights=w)` takes weights $w_j \ge 0$
+with $\sum_j w_j = 1$ and returns $\phi_i^{w} = \sum_j w_j \phi_{i,j}$. Linearity
+gives the efficiency identity
+
+$$
+\sum_{i=1}^{N} \phi_i^{w} = \sum_{j=1}^{M} w_j \nu_j(D_{\text{unique}}),
+$$
+
+which is what `nu_full` reports. `query_weights=None` is the uniform $1/M$ average
+above. Weights are rejected unless they are finite, non-negative, one per query,
+and sum to 1 within $10^{-9}$. They cannot be combined with `max_queries`.
+
+`compute_inverse_density_weights(x_val, k)` sets $w_j \propto \bar d_j$, where
+$\bar d_j$ is the mean distance from query $j$ to its $k$ nearest *other*
+validation queries. Isolated queries get more weight. This weights queries by how
+isolated they are within $Q$. It is not a density estimate of the training data.
+
+**Ties.** Distance ties are broken by row index (stable sort). This matters when
+the training set has exact duplicate feature rows, as the diamonds table does:
+the top-$K$ set, and so $\nu_j$, is only well-defined under a tie rule. Any
+independent check of the efficiency identity must use the same rule.
 
 ### Declared variants
 
