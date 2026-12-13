@@ -250,6 +250,79 @@ pub fn unpack_index(key: u64) -> usize {
     (key & 0xFFFF_FFFF) as usize
 }
 
+/// Below this many keys, 256-bucket histograms cost more than a comparison sort
+/// saves, so small games keep `sort_unstable`.
+const RADIX_MIN_LEN: usize = 256;
+
+/// Sort packed keys in place, producing exactly the order `keys.sort_unstable()`
+/// would produce, in linear time per pass.
+///
+/// Precondition: `keys[i]` was packed from row index `i`, in ascending order, so
+/// the low 32 bits strictly increase along the slice. Under that precondition a
+/// *stable* sort on the high 32 bits (the f32 distance bits, which are monotone
+/// for non-negative floats) yields the same permutation as sorting the full
+/// 64-bit key: ties on distance are already in ascending index order, and the
+/// keys are unique because the indices are.
+///
+/// `scratch` must be at least `keys.len()` long; its contents are overwritten.
+/// The four 8-bit histograms are built in one read pass (4 KiB on the stack). A
+/// pass whose digit is identical for every key is an identity permutation and is
+/// skipped.
+pub fn radix_sort_packed_keys(keys: &mut [u64], scratch: &mut [u64]) {
+    let n = keys.len();
+    if n < RADIX_MIN_LEN {
+        keys.sort_unstable();
+        return;
+    }
+    debug_assert!(scratch.len() >= n, "scratch shorter than keys");
+    debug_assert!(
+        keys.windows(2).all(|w| unpack_index(w[0]) < unpack_index(w[1])),
+        "radix precondition violated: indices must be strictly ascending"
+    );
+    let scratch = &mut scratch[..n];
+
+    let mut counts = [[0u32; 256]; 4];
+    for &key in keys.iter() {
+        let hi = key >> 32;
+        counts[0][(hi & 0xFF) as usize] += 1;
+        counts[1][((hi >> 8) & 0xFF) as usize] += 1;
+        counts[2][((hi >> 16) & 0xFF) as usize] += 1;
+        counts[3][((hi >> 24) & 0xFF) as usize] += 1;
+    }
+
+    // `data_in_keys` tracks which buffer holds the current order (ping-pong).
+    let mut data_in_keys = true;
+    for (pass, hist) in counts.iter_mut().enumerate() {
+        if hist.iter().any(|&c| c as usize == n) {
+            continue; // every key shares this digit: nothing to move
+        }
+        let shift = 32 + 8 * pass as u32;
+        let mut offset = 0u32;
+        for slot in hist.iter_mut() {
+            let count = *slot;
+            *slot = offset;
+            offset += count;
+        }
+        if data_in_keys {
+            for &key in keys.iter() {
+                let bucket = ((key >> shift) & 0xFF) as usize;
+                scratch[hist[bucket] as usize] = key;
+                hist[bucket] += 1;
+            }
+        } else {
+            for &key in scratch.iter() {
+                let bucket = ((key >> shift) & 0xFF) as usize;
+                keys[hist[bucket] as usize] = key;
+                hist[bucket] += 1;
+            }
+        }
+        data_in_keys = !data_in_keys;
+    }
+    if !data_in_keys {
+        keys.copy_from_slice(scratch);
+    }
+}
+
 /// Exact first-seen deduplication in O(N log N) via norm-window pruning.
 ///
 /// Mathematically identical to brute-force O(N^2 * D) pairwise checking:
@@ -352,8 +425,9 @@ pub fn knn_shapley_abel_fast(
     ratio: &[f64],
     k: usize,
     frontier_l: Option<usize>,
-    keys_buf: &mut [u64],  // reusable per-thread buffer, at least n_u long
-    s_buf: &mut [f64],     // reusable per-thread buffer, at least n_u long
+    keys_buf: &mut [u64],    // reusable per-thread buffer, at least n_u long
+    scratch_buf: &mut [u64], // reusable radix ping-pong buffer, at least n_u long
+    s_buf: &mut [f64],       // reusable per-thread buffer, at least n_u long
     local_phi: &mut [f64], // per-thread Shapley accumulator of length n_u
 ) {
     let n_u = q_dists.len();
@@ -378,8 +452,9 @@ pub fn knn_shapley_abel_fast(
     let l_cutoff = frontier_l.unwrap_or(n_u).clamp(1, n_u);
 
     if l_cutoff >= n_u {
-        // 100% EXACT MODE: branchless u64 register sort, zero indirect lookups.
-        keys.sort_unstable();
+        // 100% EXACT MODE: keys are packed in ascending index order, so the
+        // stable radix sort reproduces `sort_unstable` bit for bit.
+        radix_sort_packed_keys(keys, &mut scratch_buf[..n_u]);
 
         let last_idx = unpack_index(keys[n_u - 1]);
         s_buf[n_u - 1] = train_u_utilities[last_idx] / (n_u as f64);
@@ -691,6 +766,7 @@ pub fn knn_shapley_with_utility(
 
     // Per-thread reusable buffers for the packed-key Abel kernel.
     let mut keys_buf = vec![0u64; n];
+    let mut scratch_buf = vec![0u64; n];
     let mut s_buf = vec![0.0f64; n];
 
     for start in (0..m).step_by(batch) {
@@ -867,9 +943,16 @@ pub fn knn_shapley_with_utility(
                     .par_chunks(n)
                     .enumerate()
                     .map_init(
-                        || (vec![0.0f64; n], vec![0u64; n], vec![0.0f64; n]),
+                        || {
+                            (
+                                vec![0.0f64; n],
+                                vec![0u64; n],
+                                vec![0u64; n],
+                                vec![0.0f64; n],
+                            )
+                        },
                         |state, (q_local, q_dists)| {
-                            let (local_phi, keys, s) = state;
+                            let (local_phi, keys, scratch, s) = state;
                             // `map_init` state is per-thread and reused across
                             // queries, so the accumulator must be cleared here or
                             // each query's phi would include every query this
@@ -883,9 +966,10 @@ pub fn knn_shapley_with_utility(
                                 keys[i] = pack_dist_index_key(q_dists[i], i);
                             }
 
-                            // Branchless u64 sort: single-instruction comparison,
-                            // zero indirect q_dists[a] lookups.
-                            keys.sort_unstable();
+                            // Linear-time stable radix sort on the f32 distance
+                            // bits. Keys were packed in ascending index order, so
+                            // this is identical to a full u64 sort.
+                            radix_sort_packed_keys(keys.as_mut_slice(), scratch.as_mut_slice());
 
                             // Register-fused backward recurrence (single scalar
                             // accumulator s_acc scattered directly into local_phi).
@@ -990,6 +1074,7 @@ pub fn knn_shapley_with_utility(
                     k,
                     None, // full exact mode for unique rows
                     &mut keys_buf,
+                    &mut scratch_buf,
                     &mut s_buf,
                     &mut unique_phi,
                 );
@@ -1500,6 +1585,75 @@ mod tests {
     }
 
     #[test]
+    fn radix_sort_matches_sort_unstable() {
+        // The radix path must reproduce `sort_unstable` exactly: heavy distance
+        // ties, all-equal distances (every pass skipped), wide spreads, and
+        // lengths on both sides of RADIX_MIN_LEN. The scratch buffer is dirtied
+        // first to prove its prior contents never leak into the result.
+        let mut rng = small_rng(0xD15_7A7CE);
+        for &n in &[0usize, 1, 2, 255, 256, 257, 1000, 5000] {
+            for &levels in &[1u64, 4, 64, 1 << 20, u64::MAX] {
+                let source: Vec<u64> = (0..n)
+                    .map(|i| {
+                        let d = (rng.next() % levels) as f64 * 0.37;
+                        pack_dist_index_key(d, i)
+                    })
+                    .collect();
+                let mut expected = source.clone();
+                expected.sort_unstable();
+
+                let mut actual = source.clone();
+                let mut scratch = vec![0xDEAD_BEEF_DEAD_BEEFu64; n + 3];
+                radix_sort_packed_keys(&mut actual, &mut scratch);
+                assert_eq!(actual, expected, "n={n} levels={levels}");
+            }
+        }
+    }
+
+    #[test]
+    fn abel_kernel_efficiency_holds_on_radix_path() {
+        // n_u >= RADIX_MIN_LEN routes the exact kernel through the radix sort.
+        // Efficiency must still hold: sum(phi) equals the top-K mean utility.
+        let n = 600;
+        let k = 5;
+        let mut rng = small_rng(42);
+        let dists: Vec<f64> = (0..n).map(|_| (rng.next() % 10_000) as f64).collect();
+        let utils: Vec<f64> = (0..n).map(|_| (rng.next() % 2) as f64).collect();
+        let ratios = knn_ratio_vector(n, k).unwrap();
+
+        let mut keys = vec![0u64; n];
+        let mut scratch = vec![0u64; n];
+        let mut s = vec![0.0f64; n];
+        let mut phi = vec![0.0f64; n];
+        knn_shapley_abel_fast(
+            &dists,
+            &utils,
+            utils.iter().sum(),
+            &ratios,
+            k,
+            None,
+            &mut keys,
+            &mut scratch,
+            &mut s,
+            &mut phi,
+        );
+
+        let mut ranked: Vec<u64> = dists
+            .iter()
+            .enumerate()
+            .map(|(i, &d)| pack_dist_index_key(d, i))
+            .collect();
+        ranked.sort_unstable();
+        let nu: f64 = ranked[..k]
+            .iter()
+            .map(|&key| utils[unpack_index(key)])
+            .sum::<f64>()
+            / k as f64;
+        let total: f64 = phi.iter().sum();
+        assert!((total - nu).abs() < 1e-9, "sum={total} nu={nu}");
+    }
+
+    #[test]
     fn abel_kernel_ignores_reused_buffer_tail() {
         // The Sybil path hands `knn_shapley_abel_fast` buffers sized for the
         // full row count while the game is only `n_u` rows, and it reuses them
@@ -1512,6 +1666,7 @@ mod tests {
         let ratios = knn_ratio_vector(4, 2).unwrap();
 
         let mut snug_keys = vec![0u64; 3];
+        let mut snug_scratch = vec![0u64; 3];
         let mut snug_s = vec![0.0f64; 3];
         let mut snug_phi = vec![0.0f64; 3];
         knn_shapley_abel_fast(
@@ -1522,16 +1677,27 @@ mod tests {
             2,
             None,
             &mut snug_keys,
+            &mut snug_scratch,
             &mut snug_s,
             &mut snug_phi,
         );
 
         // Same game through oversized buffers dirtied by an earlier query.
         let mut keys = vec![0x41C8_0000_0000_0003u64; 64];
+        let mut scratch = vec![0x41C8_0000_0000_0003u64; 64];
         let mut s = vec![7.0f64; 64];
         let mut phi = vec![0.0f64; 3];
         knn_shapley_abel_fast(
-            &dists, &utils, 2.0, &ratios, 2, None, &mut keys, &mut s, &mut phi,
+            &dists,
+            &utils,
+            2.0,
+            &ratios,
+            2,
+            None,
+            &mut keys,
+            &mut scratch,
+            &mut s,
+            &mut phi,
         );
 
         assert_eq!(phi, snug_phi);

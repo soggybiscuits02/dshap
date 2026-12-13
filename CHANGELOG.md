@@ -12,7 +12,14 @@ ABIs**.
 
 ## [Unreleased]
 
-Nothing yet.
+### Changed
+
+- Rust KNN-Shapley kernel: the per-query packed-key sort is now a stable LSD
+  radix sort on the f32 distance bits (`radix_sort_packed_keys`), instead of
+  `sort_unstable` on the full u64 key. Output is bit-identical: keys are packed
+  in ascending index order, so stability reproduces the tie-break. Games under
+  256 rows keep `sort_unstable`. No speedup claim is made yet; it is unmeasured.
+  `knn_shapley_abel_fast` takes one extra caller-owned scratch buffer.
 
 ## [0.3.0] — 2026-12-12
 
