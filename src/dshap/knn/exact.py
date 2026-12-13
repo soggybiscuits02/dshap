@@ -326,6 +326,53 @@ def _validate_query_weights(weights: npt.ArrayLike, m: int) -> npt.NDArray[np.fl
     return arr
 
 
+def compute_training_scarcity_weights(
+    x_val: npt.ArrayLike,
+    x_train: npt.ArrayLike,
+    k: int = 10,
+    power: float = 2.0,
+) -> npt.NDArray[np.float64]:
+    """Query weights proportional to how far each query sits from the training data.
+
+    Query ``q`` gets score ``d_q ** power``, where ``d_q`` is its mean euclidean
+    distance to its ``k`` nearest rows of ``x_train``. Queries in sparse regions of
+    the training set score high. The scores are normalised to sum to 1.
+
+    Unlike :func:`compute_inverse_density_weights`, this uses the training set,
+    not the validation set, to measure isolation. ``power=0`` gives uniform
+    weights. If every score is zero, uniform ``1/M`` weights are returned.
+    """
+    if k < 1:
+        raise KNNShapleyError(f"k must be >= 1, got {k}")
+    if not np.isfinite(power) or power < 0.0:
+        raise KNNShapleyError(f"power must be finite and >= 0, got {power}")
+    q = _as_2d(x_val, "x_val").astype(np.float64)
+    xt = _as_2d(x_train, "x_train").astype(np.float64)
+    if q.shape[1] != xt.shape[1]:
+        raise KNNShapleyError(
+            f"feature dimensions differ: x_val {q.shape[1]}, x_train {xt.shape[1]}"
+        )
+    n_train = xt.shape[0]
+    if k > n_train:
+        raise KNNShapleyError(f"k={k} exceeds the {n_train} training rows")
+    m = q.shape[0]
+    train_sq = np.einsum("ij,ij->i", xt, xt)
+    mean_dist = np.empty(m, dtype=np.float64)
+    chunk = 1024
+    for start in range(0, m, chunk):
+        stop = min(start + chunk, m)
+        block = q[start:stop]
+        d2 = np.einsum("ij,ij->i", block, block)[:, None] - 2.0 * (block @ xt.T) + train_sq[None, :]
+        np.maximum(d2, 0.0, out=d2)
+        nearest = np.partition(d2, k - 1, axis=1)[:, :k]
+        mean_dist[start:stop] = np.sqrt(nearest).mean(axis=1)
+    scores = mean_dist**power
+    total = float(scores.sum())
+    if not np.isfinite(total) or total <= 0.0:
+        return np.full(m, 1.0 / m, dtype=np.float64)
+    return scores / total
+
+
 def compute_inverse_density_weights(x_val: npt.ArrayLike, k: int = 5) -> npt.NDArray[np.float64]:
     """Query weights proportional to each query's mean distance to its neighbours.
 

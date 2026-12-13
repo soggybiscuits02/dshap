@@ -5,9 +5,12 @@ Rare manifold: the largest 5% of diamonds by carat (training-pool rows with
 carat at or above the 95th percentile). Validation set: 950 queries drawn from
 the common manifold and 50 from the rare one, so 5% of queries are rare.
 
-Compares two query-weight schemes on the same split:
+Compares three query-weight schemes on the same split:
   * uniform 1/M (the standard average);
-  * inverse-density weights (`compute_inverse_density_weights`).
+  * validation-density weights (`compute_inverse_density_weights`): weight by mean
+    distance to the other validation queries;
+  * training-scarcity weights (`compute_training_scarcity_weights`, k=10, power=2):
+    weight by mean distance to the training pool, raised to a power.
 
 Reports, per seed:
   * the share of total payout held by rare-manifold training rows;
@@ -39,7 +42,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "bench"))
 from prepare_diamonds import encode, fetch_wheel, load_source, standardise
 
 from dshap.knn import knn_shapley
-from dshap.knn.exact import compute_inverse_density_weights
+from dshap.knn.exact import compute_inverse_density_weights, compute_training_scarcity_weights
 
 N_QUERIES = 1000
 RARE_QUERIES = 50  # 5% of the validation set
@@ -115,9 +118,14 @@ def run_seed(seed: int, x: NDArray[np.float64], y: NDArray[np.int64]) -> dict[st
     m = N_QUERIES
     uniform = np.full(m, 1.0 / m)
     density = compute_inverse_density_weights(s["x_val"], K)
+    scarcity = compute_training_scarcity_weights(s["x_val"], s["x_train"], k=10, power=2.0)
 
     out: dict[str, Any] = {"seed": seed, "n_train": int(s["x_train"].shape[0])}
-    for name, w in (("uniform", uniform), ("inverse_density", density)):
+    for name, w in (
+        ("uniform", uniform),
+        ("inverse_density", density),
+        ("training_scarcity", scarcity),
+    ):
         t0 = time.perf_counter()
         res = knn_shapley(
             s["x_train"],
@@ -139,9 +147,9 @@ def run_seed(seed: int, x: NDArray[np.float64], y: NDArray[np.int64]) -> dict[st
             "nu_w": expected,
             "seconds": elapsed,
         }
-    out["rare_payout_ratio"] = (
-        out["inverse_density"]["rare_payout_share"] / out["uniform"]["rare_payout_share"]
-    )
+    base = out["uniform"]["rare_payout_share"]
+    out["rare_payout_ratio"] = out["inverse_density"]["rare_payout_share"] / base
+    out["scarcity_payout_ratio"] = out["training_scarcity"]["rare_payout_share"] / base
     return out
 
 
@@ -167,13 +175,15 @@ def main() -> int:
         arr = np.asarray(vals)
         return float(arr.mean()), float(arr.std())
 
+    schemes = ("uniform", "inverse_density", "training_scarcity")
     summary = {
         "uniform_rare_share": stat(["uniform", "rare_payout_share"]),
         "inverse_rare_share": stat(["inverse_density", "rare_payout_share"]),
+        "scarcity_rare_share": stat(["training_scarcity", "rare_payout_share"]),
         "rare_ratio": stat(["rare_payout_ratio"]),
+        "scarcity_ratio": stat(["scarcity_payout_ratio"]),
         "max_efficiency_residual": max(
-            max(r["uniform"]["efficiency_residual"], r["inverse_density"]["efficiency_residual"])
-            for r in runs
+            r[name]["efficiency_residual"] for r in runs for name in schemes
         ),
     }
     doc = {

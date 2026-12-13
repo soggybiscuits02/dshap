@@ -538,15 +538,20 @@ fn additive_shapley(
     query_targets: &[f64],
     k: usize,
     kernel: UtilityKernel,
+    query_weights: Option<&[f64]>,
 ) -> Vec<f64> {
     let n = train_targets.len();
     let n_queries = query_targets.len();
     let mut phi = vec![0.0f64; n];
     let kf = k as f64;
     let nqf = n_queries as f64;
-    for &yq in query_targets {
+    for (qi, &yq) in query_targets.iter().enumerate() {
         for (i, &yt) in train_targets.iter().enumerate() {
-            phi[i] += eval_utility(kernel, yt, yq) / (nqf * kf);
+            let utility = eval_utility(kernel, yt, yq);
+            phi[i] += match query_weights {
+                Some(w) => w[qi] * utility / kf,
+                None => utility / (nqf * kf),
+            };
         }
     }
     phi
@@ -605,6 +610,54 @@ pub fn knn_shapley(
     )
 }
 
+/// One query's exact KNN-Shapley contribution, accumulated into `out`.
+///
+/// `q_dists` holds the query's distances to all N rows. `keys`, `scratch`
+/// and `s` are caller-owned buffers of length N, reused across queries.
+/// Adds `scale * phi_q` into `out`, so `scale` is the query weight (1.0 for
+/// the uniform average).
+#[allow(clippy::too_many_arguments)]
+fn exact_query_contribution(
+    q_dists: &[f64],
+    q_y: f64,
+    train_targets: &[f64],
+    kernel: UtilityKernel,
+    ratios: &[f64],
+    keys: &mut [u64],
+    scratch: &mut [u64],
+    s: &mut [f64],
+    out: &mut [f64],
+    scale: f64,
+) {
+    let n = q_dists.len();
+    for (i, key) in keys.iter_mut().enumerate().take(n) {
+        *key = pack_dist_index_key(q_dists[i], i);
+    }
+    // Keys were packed in ascending index order, so this is identical to a
+    // full u64 sort (see `radix_sort_packed_keys`).
+    radix_sort_packed_keys(keys, scratch);
+
+    let last_idx = unpack_index(keys[n - 1]);
+    s[n - 1] = eval_utility(kernel, train_targets[last_idx], q_y) / (n as f64);
+    for pos in (0..n - 1).rev() {
+        let curr = unpack_index(keys[pos]);
+        let nxt = unpack_index(keys[pos + 1]);
+        let diff = eval_utility(kernel, train_targets[curr], q_y)
+            - eval_utility(kernel, train_targets[nxt], q_y);
+        s[pos] = s[pos + 1] + diff * ratios[pos];
+    }
+    for (&key, &sv) in keys.iter().zip(s.iter()) {
+        out[unpack_index(key)] += scale * sv;
+    }
+}
+
+/// Fixed query-block size for the deterministic exact reduction.
+///
+/// Queries are grouped into blocks of this many consecutive global indices.
+/// The block layout depends only on the query index, so the summation order is
+/// the same for any thread count or schedule.
+pub const QUERY_BLOCK: usize = 32;
+
 /// Compute exact KNN-Shapley values with a configurable utility kernel and
 /// optional Sybil-cluster discounting.
 ///
@@ -623,7 +676,7 @@ pub fn knn_shapley(
 ///   values (see `scripts/bench_frontier_accuracy.py`). Only `None` (or a value
 ///   `>= N`) yields bit-exact KNN-Shapley.
 #[allow(clippy::too_many_arguments, clippy::neg_cmp_op_on_partial_ord)]
-pub fn knn_shapley_with_utility(
+pub fn knn_shapley_weighted(
     train: &[f64],
     train_targets: &[f64],
     n: usize,
@@ -640,6 +693,7 @@ pub fn knn_shapley_with_utility(
     sybil_epsilon: Option<f64>,
     frontier_l: Option<usize>,
     score_clamp: Option<f64>,
+    query_weights: Option<&[f64]>,
 ) -> Result<KNNShapleyResult> {
     if let Some(eps) = sybil_epsilon
         && (!eps.is_finite() || eps < 0.0)
@@ -686,6 +740,27 @@ pub fn knn_shapley_with_utility(
         )));
     }
 
+    if queries.len() != m * query_dim {
+        return Err(DshapCoreError::Knn(format!(
+            "queries has {} elements but expected {}",
+            queries.len(),
+            m * query_dim
+        )));
+    }
+    if let Some(w) = query_weights {
+        validate_query_weights(w, m)?;
+        if max_queries.is_some_and(|q| q < m) {
+            return Err(DshapCoreError::Knn(
+                "query_weights cannot be combined with max_queries subsampling".to_string(),
+            ));
+        }
+        if frontier_l.is_some_and(|l| l < n) {
+            return Err(DshapCoreError::Knn(
+                "query_weights is not supported by the experimental frontier_l mode".to_string(),
+            ));
+        }
+    }
+
     let (q_features, q_targets, m) = if let Some(max_q) = max_queries {
         if max_q < 1 {
             return Err(DshapCoreError::Knn(format!(
@@ -718,7 +793,7 @@ pub fn knn_shapley_with_utility(
 
     if n < k {
         // Additive branch.
-        let phi = additive_shapley(train_targets, &q_targets, k, kernel);
+        let phi = additive_shapley(train_targets, &q_targets, k, kernel, query_weights);
         apply_score_clamp(&phi, score_clamp)?;
         let nu_full: f64 = phi.iter().sum();
         return Ok(KNNShapleyResult {
@@ -734,7 +809,14 @@ pub fn knn_shapley_with_utility(
         });
     }
 
-    let batch = query_batch_size.unwrap_or(m).min(m);
+    // Round large batches to whole query blocks so a block never straddles two
+    // batches. Small batches (< QUERY_BLOCK) keep their size.
+    let requested_batch = query_batch_size.unwrap_or(m).min(m);
+    let batch = if requested_batch >= QUERY_BLOCK {
+        requested_batch - requested_batch % QUERY_BLOCK
+    } else {
+        requested_batch
+    };
     let ratios = knn_ratio_vector(n, k)?;
 
     // Precompute squared norms as raw Vecs (zero-copy, no ndarray overhead).
@@ -935,90 +1017,62 @@ pub fn knn_shapley_with_utility(
                     }
                 }
             } else {
-                // ---- 2b. Exact bit-packed register sort mode (full exact, L = N) ----
-                // For each query, pack (dist_f32_bits, index) into u64 keys,
-                // sort with zero indirect memory lookups, then register-fused
-                // backward recurrence.
-                let batch_phi: Vec<f64> = dists
-                    .par_chunks(n)
-                    .enumerate()
-                    .map_init(
-                        || {
-                            (
-                                vec![0.0f64; n],
-                                vec![0u64; n],
-                                vec![0u64; n],
-                                vec![0.0f64; n],
-                            )
-                        },
-                        |state, (q_local, q_dists)| {
-                            let (local_phi, keys, scratch, s) = state;
-                            // `map_init` state is per-thread and reused across
-                            // queries, so the accumulator must be cleared here or
-                            // each query's phi would include every query this
-                            // thread already processed.
-                            local_phi.fill(0.0);
-                            let q_global = start + q_local;
-                            let q_y = q_targets[q_global];
-
-                            // Pack keys: (f32_dist_bits << 32) | index
-                            for i in 0..n {
-                                keys[i] = pack_dist_index_key(q_dists[i], i);
-                            }
-
-                            // Linear-time stable radix sort on the f32 distance
-                            // bits. Keys were packed in ascending index order, so
-                            // this is identical to a full u64 sort.
-                            radix_sort_packed_keys(keys.as_mut_slice(), scratch.as_mut_slice());
-
-                            // Register-fused backward recurrence (single scalar
-                            // accumulator s_acc scattered directly into local_phi).
-                            let last_idx = unpack_index(keys[n - 1]);
-                            s[n - 1] =
-                                eval_utility(kernel, train_targets[last_idx], q_y) / (n as f64);
-
-                            for pos in (0..n - 1).rev() {
-                                let curr = unpack_index(keys[pos]);
-                                let nxt = unpack_index(keys[pos + 1]);
-                                let diff = eval_utility(kernel, train_targets[curr], q_y)
-                                    - eval_utility(kernel, train_targets[nxt], q_y);
-                                s[pos] = s[pos + 1] + diff * ratios[pos];
-                            }
-
-                            // Scatter φ back to original row indices.
-                            for pos in 0..n {
-                                local_phi[unpack_index(keys[pos])] += s[pos];
-                            }
-
-                            local_phi.clone()
-                        },
-                    )
-                    .reduce(
-                        || vec![0.0f64; n],
-                        |mut acc, part| {
-                            for (a, b) in acc.iter_mut().zip(part.iter()) {
-                                *a += *b;
-                            }
-                            acc
-                        },
-                    );
-
-                for (i, v) in batch_phi.iter().enumerate() {
-                    phi_sum[i] += v;
+                // ---- 2b. Exact register sort mode (full exact, L = N) ----
+                // Deterministic block reduction. Blocks are fixed runs of
+                // QUERY_BLOCK global query indices. Each block is summed
+                // sequentially in query order, blocks run in parallel, and the
+                // block sums are folded into phi_sum in block-index order.
+                // Rayon's `reduce` combined partial sums in a
+                // schedule-dependent order, which made results differ at the
+                // last bit between runs. Here the summation tree depends only on
+                // the query indices, not on thread count or scheduling.
+                let first_block = start / QUERY_BLOCK;
+                let last_block = (stop - 1) / QUERY_BLOCK;
+                let block_sums: Vec<Vec<f64>> = (first_block..=last_block)
+                    .into_par_iter()
+                    .map(|block| {
+                        let lo = (block * QUERY_BLOCK).max(start);
+                        let hi = ((block + 1) * QUERY_BLOCK).min(stop);
+                        let mut acc = vec![0.0f64; n];
+                        let mut keys = vec![0u64; n];
+                        let mut scratch = vec![0u64; n];
+                        let mut s = vec![0.0f64; n];
+                        for q_global in lo..hi {
+                            let qi = q_global - start;
+                            exact_query_contribution(
+                                &dists[qi * n..(qi + 1) * n],
+                                q_targets[q_global],
+                                train_targets,
+                                kernel,
+                                &ratios,
+                                &mut keys,
+                                &mut scratch,
+                                &mut s,
+                                &mut acc,
+                                query_weights.map_or(1.0, |w| w[q_global]),
+                            );
+                        }
+                        acc
+                    })
+                    .collect();
+                for block_sum in &block_sums {
+                    for (total, v) in phi_sum.iter_mut().zip(block_sum.iter()) {
+                        *total += *v;
+                    }
                 }
 
                 // Full coalition value: mean of top-K utilities.
-                // Use packed-key select_nth_unstable for O(N) top-K selection.
                 let kk = k.min(n);
                 for qi in 0..b_len {
                     let yq = q_targets[start + qi];
-                    if kk >= n {
-                        // All rows are in top-K: sum all utilities directly.
+                    let scale = query_weights.map_or(1.0, |w| w[start + qi]);
+                    let value = if kk >= n {
+                        // All rows in top-K: sum all utilities directly.
                         let mut cnt: f64 = 0.0;
                         for &target in train_targets.iter().take(n) {
                             cnt += eval_utility(kernel, target, yq);
                         }
-                        full_total += cnt / kk as f64;
+                        cnt / kk as f64
                     } else {
                         let mut top_keys: Vec<u64> = (0..n)
                             .map(|i| pack_dist_index_key(dists[qi * n + i], i))
@@ -1029,8 +1083,9 @@ pub fn knn_shapley_with_utility(
                             let idx = unpack_index(key);
                             cnt += eval_utility(kernel, train_targets[idx], yq);
                         }
-                        full_total += cnt / kk as f64;
-                    }
+                        cnt / kk as f64
+                    };
+                    full_total += scale * value;
                 }
             }
         } else if sybil_epsilon.is_some() {
@@ -1041,6 +1096,7 @@ pub fn knn_shapley_with_utility(
             // ---- 2b. Sybil mode: first-seen dedup + Abel quickselect ----
             for qi in 0..b_len {
                 let yq = q_targets[start + qi];
+                let scale = query_weights.map_or(1.0, |w| w[start + qi]);
                 let q_dists = &dists[qi * n..(qi + 1) * n];
 
                 // Build filtered unique rows in distance order.
@@ -1081,20 +1137,23 @@ pub fn knn_shapley_with_utility(
 
                 // Scatter unique-row phi to original indices.
                 for (pos, &row_idx) in unique_order.iter().enumerate() {
-                    phi_sum[row_idx] += unique_phi[pos];
+                    phi_sum[row_idx] += scale * unique_phi[pos];
                 }
 
                 // Full coalition value over unique rows.
                 let kk = k.min(unique_order.len());
                 let cnt: f64 = unique_utils.iter().take(kk).sum();
-                full_total += cnt / kk as f64;
+                full_total += scale * (cnt / kk as f64);
             }
         }
     }
 
-    let phi: Vec<f64> = phi_sum.iter().map(|v| v / m as f64).collect();
+    // Uniform averaging divides by M. With weights the weights already sum to 1,
+    // so no division is needed (dividing by 1.0 is exact).
+    let norm = if query_weights.is_some() { 1.0 } else { m as f64 };
+    let phi: Vec<f64> = phi_sum.iter().map(|v| v / norm).collect();
     apply_score_clamp(&phi, score_clamp)?;
-    let nu_full = full_total / m as f64;
+    let nu_full = full_total / norm;
 
     Ok(KNNShapleyResult {
         phi,
@@ -1107,6 +1166,49 @@ pub fn knn_shapley_with_utility(
         nu_full,
         kernel: kernel.name().to_string(),
     })
+}
+
+/// Exact KNN-Shapley with a configurable utility kernel and uniform query
+/// averaging, `phi = (1/M) sum_q phi_q`. See [`knn_shapley_weighted`] for the
+/// argument meanings and for per-query weights.
+#[allow(clippy::too_many_arguments)]
+pub fn knn_shapley_with_utility(
+    train: &[f64],
+    train_targets: &[f64],
+    n: usize,
+    dim: usize,
+    queries: &[f64],
+    query_targets: &[f64],
+    m: usize,
+    query_dim: usize,
+    k: usize,
+    query_batch_size: Option<usize>,
+    max_queries: Option<usize>,
+    seed: u64,
+    kernel: UtilityKernel,
+    sybil_epsilon: Option<f64>,
+    frontier_l: Option<usize>,
+    score_clamp: Option<f64>,
+) -> Result<KNNShapleyResult> {
+    knn_shapley_weighted(
+        train,
+        train_targets,
+        n,
+        dim,
+        queries,
+        query_targets,
+        m,
+        query_dim,
+        k,
+        query_batch_size,
+        max_queries,
+        seed,
+        kernel,
+        sybil_epsilon,
+        frontier_l,
+        score_clamp,
+        None,
+    )
 }
 
 /// Simple PRNG for deterministic subsampling (PCG64-lite, xorshift-based).
@@ -1157,122 +1259,6 @@ pub fn validate_query_weights(weights: &[f64], m: usize) -> Result<()> {
         )));
     }
     Ok(())
-}
-
-/// Query-weighted exact KNN-Shapley.
-///
-/// Computes `phi = sum_q w_q * phi_q`, where `phi_q` is the exact single-query
-/// KNN-Shapley vector for query `q`. Each `phi_q` is efficient for `nu_q`, so
-/// `sum_i phi_i = sum_q w_q * nu_q(D_unique)`, which is what `nu_full` reports.
-///
-/// `query_weights = None` delegates to [`knn_shapley_with_utility`] unchanged,
-/// so the uniform batched path keeps its exact arithmetic.
-///
-/// Performance: the weighted path runs the kernel once per query with non-zero
-/// weight and does not batch queries together, so it is slower than the
-/// uniform path. Weights cannot be combined with `max_queries` subsampling.
-#[allow(clippy::too_many_arguments)]
-pub fn knn_shapley_weighted(
-    train: &[f64],
-    train_targets: &[f64],
-    n: usize,
-    dim: usize,
-    queries: &[f64],
-    query_targets: &[f64],
-    m: usize,
-    query_dim: usize,
-    k: usize,
-    query_batch_size: Option<usize>,
-    max_queries: Option<usize>,
-    seed: u64,
-    kernel: UtilityKernel,
-    sybil_epsilon: Option<f64>,
-    frontier_l: Option<usize>,
-    score_clamp: Option<f64>,
-    query_weights: Option<&[f64]>,
-) -> Result<KNNShapleyResult> {
-    let Some(weights) = query_weights else {
-        return knn_shapley_with_utility(
-            train,
-            train_targets,
-            n,
-            dim,
-            queries,
-            query_targets,
-            m,
-            query_dim,
-            k,
-            query_batch_size,
-            max_queries,
-            seed,
-            kernel,
-            sybil_epsilon,
-            frontier_l,
-            score_clamp,
-        );
-    };
-    validate_query_weights(weights, m)?;
-    if max_queries.is_some_and(|q| q < m) {
-        return Err(DshapCoreError::Knn(
-            "query_weights cannot be combined with max_queries subsampling".to_string(),
-        ));
-    }
-    if queries.len() != m * query_dim {
-        return Err(DshapCoreError::Knn(format!(
-            "queries has {} elements but expected {}",
-            queries.len(),
-            m * query_dim
-        )));
-    }
-
-    let mut phi = vec![0.0f64; n];
-    let mut nu_full = 0.0f64;
-    let mut peak = 0usize;
-    let mut branch: Option<String> = None;
-    for (q, &w) in weights.iter().enumerate() {
-        if w == 0.0 {
-            continue;
-        }
-        let r = knn_shapley_with_utility(
-            train,
-            train_targets,
-            n,
-            dim,
-            &queries[q * query_dim..(q + 1) * query_dim],
-            &query_targets[q..q + 1],
-            1,
-            query_dim,
-            k,
-            Some(1),
-            None,
-            seed,
-            kernel,
-            sybil_epsilon,
-            frontier_l,
-            None,
-        )?;
-        for (acc, v) in phi.iter_mut().zip(r.phi.iter()) {
-            *acc += w * *v;
-        }
-        nu_full += w * r.nu_full;
-        peak = peak.max(r.estimated_peak_bytes);
-        if branch.is_none() {
-            branch = Some(r.branch);
-        }
-    }
-
-    apply_score_clamp(&phi, score_clamp)?;
-    Ok(KNNShapleyResult {
-        phi,
-        n,
-        n_queries: m,
-        k,
-        query_batch_size: 1,
-        estimated_peak_bytes: peak,
-        branch: branch.unwrap_or_default(),
-        nu_full,
-        kernel: kernel.name().to_string(),
-    })
 }
 
 #[cfg(test)]
@@ -2030,5 +2016,57 @@ mod query_weight_tests {
         assert!(call(&[1.5f64, -0.5, 0.0, 0.0][..]).is_err()); // negative
         assert!(call(&[0.5f64, 0.5, 0.0][..]).is_err()); // wrong length
         assert!(call(&[f64::NAN, 0.0, 0.0, 1.0][..]).is_err());
+    }
+
+    #[test]
+    fn exact_path_is_bit_identical_across_thread_counts_and_runs() {
+        let n = 300usize;
+        let dim = 3usize;
+        let m = 100usize;
+        let train: Vec<f64> = (0..n * dim).map(|i| ((i as f64) * 0.618).sin() * 2.0).collect();
+        let train_y: Vec<f64> = (0..n).map(|i| (i % 4) as f64).collect();
+        let queries: Vec<f64> = (0..m * dim).map(|i| ((i as f64) * 0.371).cos() * 2.0).collect();
+        let query_y: Vec<f64> = (0..m).map(|j| (j % 4) as f64).collect();
+        let raw: Vec<f64> = (0..m).map(|j| 1.0 + (j % 7) as f64).collect();
+        let total: f64 = raw.iter().sum();
+        let weights: Vec<f64> = raw.iter().map(|v| v / total).collect();
+
+        let run = |threads: usize, w: Option<&[f64]>| -> Vec<u64> {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .expect("build pool");
+            let result = pool
+                .install(|| {
+                    knn_shapley_weighted(
+                        &train,
+                        &train_y,
+                        n,
+                        dim,
+                        &queries,
+                        &query_y,
+                        m,
+                        dim,
+                        5,
+                        Some(40),
+                        None,
+                        0,
+                        UtilityKernel::DiscreteMatch,
+                        None,
+                        None,
+                        None,
+                        w,
+                    )
+                })
+                .expect("kernel");
+            result.phi.iter().map(|v| v.to_bits()).collect()
+        };
+
+        let uniform = run(1, None);
+        assert_eq!(uniform, run(4, None));
+        assert_eq!(uniform, run(4, None));
+        let weighted = run(1, Some(&weights[..]));
+        assert_eq!(weighted, run(3, Some(&weights[..])));
+        assert_eq!(weighted, run(4, Some(&weights[..])));
     }
 }

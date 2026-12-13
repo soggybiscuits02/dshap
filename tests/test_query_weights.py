@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from dshap.knn import KNNShapleyError, knn_shapley
-from dshap.knn.exact import compute_inverse_density_weights
+from dshap.knn.exact import compute_inverse_density_weights, compute_training_scarcity_weights
 
 
 def _brute_nu_w(x, y, q, yq, w, k):
@@ -123,3 +123,48 @@ def test_inverse_density_degenerate_inputs():
     np.testing.assert_allclose(compute_inverse_density_weights(np.ones((1, 2))), [1.0])
     same = compute_inverse_density_weights(np.zeros((5, 2)), k=2)
     np.testing.assert_allclose(same, np.full(5, 0.2))
+
+
+def test_training_scarcity_weights_are_a_distribution():
+    rng = np.random.default_rng(4)
+    train = rng.normal(0.0, 0.1, size=(200, 2))
+    queries = np.array([[0.0, 0.0], [0.05, 0.02], [4.0, 4.0]])
+    w = compute_training_scarcity_weights(queries, train, k=10, power=2.0)
+    assert w.shape == (3,)
+    assert np.all(w >= 0)
+    assert abs(w.sum() - 1.0) < 1e-12
+    assert w[2] > w[0] and w[2] > w[1]
+
+
+def test_training_scarcity_matches_power_law():
+    rng = np.random.default_rng(5)
+    train = rng.normal(size=(100, 3))
+    queries = rng.normal(size=(6, 3)) * 2.0
+    k, power = 4, 2.0
+    d = np.sqrt(((queries[:, None, :] - train[None, :, :]) ** 2).sum(-1))
+    mean_k = np.sort(d, axis=1)[:, :k].mean(axis=1)
+    expected = mean_k**power
+    expected /= expected.sum()
+    w = compute_training_scarcity_weights(queries, train, k=k, power=power)
+    np.testing.assert_allclose(w, expected, rtol=1e-12, atol=0)
+
+
+def test_training_scarcity_power_zero_is_uniform():
+    rng = np.random.default_rng(6)
+    train = rng.normal(size=(50, 2))
+    queries = rng.normal(size=(8, 2))
+    w = compute_training_scarcity_weights(queries, train, k=5, power=0.0)
+    np.testing.assert_allclose(w, np.full(8, 1 / 8), rtol=0, atol=1e-15)
+
+
+def test_training_scarcity_rejects_bad_inputs():
+    train = np.zeros((4, 2))
+    queries = np.ones((2, 2))
+    with pytest.raises(KNNShapleyError, match="exceeds"):
+        compute_training_scarcity_weights(queries, train, k=5)
+    with pytest.raises(KNNShapleyError, match="power"):
+        compute_training_scarcity_weights(queries, train, k=2, power=-1.0)
+    with pytest.raises(KNNShapleyError, match="k must"):
+        compute_training_scarcity_weights(queries, train, k=0)
+    with pytest.raises(KNNShapleyError, match="dimensions"):
+        compute_training_scarcity_weights(queries, np.zeros((4, 3)), k=2)
