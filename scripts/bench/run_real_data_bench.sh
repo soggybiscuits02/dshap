@@ -3,9 +3,10 @@
 #
 # Usage: run_real_data_bench.sh <head_tree> <baseline_tree> <out_dir>
 #
-# The same harness (crates/dshap-core/examples/bench_real.rs) is built and run
-# in both trees on identical data. Runs are sequential, head first, to keep
-# the comparison on the same machine state.
+# The same harness (crates/dshap-core/examples/bench_real.rs) is built once per
+# tree and run on identical data. Runs are interleaved (head, base, head, base)
+# so slow drift on the runner affects both trees alike. Each tree is run twice,
+# so run-to-run variation is measured rather than assumed.
 #
 # Environment overrides: SIZES (comma list), REPS, K.
 set -euo pipefail
@@ -17,6 +18,7 @@ SIZES=${SIZES:-10000,25000,52940}
 REPS=${REPS:-7}
 K=${K:-5}
 EXAMPLE=crates/dshap-core/examples/bench_real.rs
+BIN=target/release/examples/bench_real
 
 mkdir -p "$OUT/data"
 python3 "$HEAD_TREE/scripts/bench/prepare_diamonds.py" --out "$OUT/data"
@@ -27,17 +29,24 @@ python3 "$HEAD_TREE/scripts/bench/prepare_diamonds.py" --out "$OUT/data"
 mkdir -p "$BASE_TREE/crates/dshap-core/examples"
 cp "$HEAD_TREE/$EXAMPLE" "$BASE_TREE/$EXAMPLE"
 
-run_tree() {
-  local label=$1 tree=$2
-  (cd "$tree" && cargo run --release -q -p dshap-core --example bench_real -- \
-     --train "$OUT/data/train.csv" --queries "$OUT/data/queries.csv" \
-     --sizes "$SIZES" --k "$K" --reps "$REPS") > "$OUT/$label.jsonl"
-  echo "wrote $OUT/$label.jsonl"
+for tree in "$HEAD_TREE" "$BASE_TREE"; do
+  (cd "$tree" && cargo build --release -q -p dshap-core --example bench_real)
+done
+
+run_once() {
+  local tree_label=$1 tree=$2 run=$3
+  local label="${tree_label}_r${run}"
+  "$tree/$BIN" \
+    --train "$OUT/data/train.csv" --queries "$OUT/data/queries.csv" \
+    --sizes "$SIZES" --k "$K" --reps "$REPS" \
+    --dump-dir "$OUT/phi/$label" > "$OUT/$label.jsonl"
+  echo "== $label"
   cat "$OUT/$label.jsonl"
 }
 
-run_tree head "$HEAD_TREE"
-run_tree base "$BASE_TREE"
+for run in 1 2; do
+  run_once head "$HEAD_TREE" "$run"
+  run_once base "$BASE_TREE" "$run"
+done
 
-python3 "$HEAD_TREE/scripts/bench/summarize.py" \
-  "$OUT/head.jsonl" "$OUT/base.jsonl" "$OUT/data/manifest.json" | tee "$OUT/summary.md"
+python3 "$HEAD_TREE/scripts/bench/summarize.py" "$OUT" "$OUT/data/manifest.json" | tee "$OUT/summary.md"

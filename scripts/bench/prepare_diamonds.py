@@ -47,7 +47,8 @@ CLARITY_ORDER = ["I1", "SI2", "SI1", "VS2", "VS1", "VVS2", "VVS1", "IF"]
 
 
 def fetch_wheel(workdir: Path) -> Path:
-    subprocess.run(
+    # Fixed argv (no shell, pinned spec): nothing here is attacker-controlled.
+    subprocess.run(  # noqa: S603
         [sys.executable, "-m", "pip", "download", "--no-deps", "-q", PLOTNINE_SPEC, "-d", str(workdir)],
         check=True,
     )
@@ -112,7 +113,8 @@ def main() -> None:
     n_cols = len(matrix[0])
     standardise(matrix, n_cols - 1)  # standardise features, not the label
 
-    random.Random(SPLIT_SEED).shuffle(matrix)
+    # Reproducible split for a benchmark, not a security control.
+    random.Random(SPLIT_SEED).shuffle(matrix)  # noqa: S311
     queries = matrix[-N_QUERIES:]
     train = matrix[:-N_QUERIES]
 
@@ -128,7 +130,7 @@ def main() -> None:
         "train_pool_rows": len(train),
         "query_rows": len(queries),
         "split_seed": SPLIT_SEED,
-        "features": NUMERIC + ["color_ordinal", "clarity_ordinal"],
+        "features": [*NUMERIC, "color_ordinal", "clarity_ordinal"],
         "label": "cut_ordinal",
         "label_classes": CUT_ORDER,
         "standardisation": "unsupervised mean/std over the full table, features only",

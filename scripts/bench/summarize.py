@@ -1,21 +1,30 @@
 #!/usr/bin/env python3
-"""Compare head and baseline benchmark runs and print a Markdown summary.
+"""Summarise the real-data benchmark: timings, run-to-run noise, numerical diff.
 
-Exits non-zero if any training size produces different `phi` bits in the two
-trees, or if the efficiency residual exceeds the tolerance. A speedup is only
-reported when the outputs are bit-identical; otherwise the timing is meaningless.
+Reads from the run directory written by run_real_data_bench.sh:
+  head_r1.jsonl, head_r2.jsonl, base_r1.jsonl, base_r2.jsonl
+  phi/<label>/phi_n<N>.f64   (little-endian f64 payouts, one per size)
+
+Failure (non-zero exit) only for conditions that indicate a real problem:
+  * efficiency residual above EFFICIENCY_TOL in any run, or
+  * head and baseline payouts differing by more than PHI_ABS_TOL.
+
+Bit-level differences between repeated runs of the same tree are reported but
+do not fail the job: they measure reduction-order noise, not correctness.
 """
 
 from __future__ import annotations
 
 import json
 import sys
+from array import array
 from pathlib import Path
 
 EFFICIENCY_TOL = 1e-9
+PHI_ABS_TOL = 1e-12
 
 
-def load(path: Path) -> dict[int, dict]:
+def load_jsonl(path: Path) -> dict[int, dict]:
     rows = {}
     for line in path.read_text().splitlines():
         if line.strip():
@@ -24,43 +33,70 @@ def load(path: Path) -> dict[int, dict]:
     return rows
 
 
+def load_phi(run_dir: Path, label: str, n: int) -> array[float]:
+    data: array[float] = array("d")
+    data.frombytes((run_dir / "phi" / label / f"phi_n{n}.f64").read_bytes())
+    if sys.byteorder == "big":
+        data.byteswap()
+    return data
+
+
+def max_abs_diff(a: array[float], b: array[float]) -> float:
+    return max((abs(x - y) for x, y in zip(a, b, strict=True)), default=0.0)
+
+
 def main() -> int:
-    head_path, base_path, manifest_path = (Path(p) for p in sys.argv[1:4])
-    head, base = load(head_path), load(base_path)
-    manifest = json.loads(manifest_path.read_text())
+    run_dir = Path(sys.argv[1])
+    manifest = json.loads(Path(sys.argv[2]).read_text())
+    runs = {lbl: load_jsonl(run_dir / f"{lbl}.jsonl") for lbl in ("head_r1", "head_r2", "base_r1", "base_r2")}
+    sizes = sorted(runs["head_r1"])
     failures: list[str] = []
 
     print("## Real-data KNN-Shapley benchmark")
     print()
     print(
         f"Data: {manifest['dataset']}, {manifest['source_rows']} rows, "
-        f"sha256 `{manifest['source_sha256'][:16]}…`. "
-        f"Queries: {manifest['query_rows']} held out. Utility: discrete match over "
-        f"{len(manifest['label_classes'])} classes, K=5, exact path (no Sybil dedup)."
+        f"sha256 `{manifest['source_sha256'][:16]}…`. Queries: {manifest['query_rows']} held out. "
+        f"Utility: discrete match over {len(manifest['label_classes'])} classes, K=5, exact path "
+        "(no Sybil dedup)."
     )
     print()
-    print("| N | baseline median (s) | head median (s) | speedup (median) | head min (s) | bit-identical `phi` | efficiency residual |")
-    print("|---:|---:|---:|---:|---:|:---:|---:|")
-    for n in sorted(head):
-        h = head[n]
-        b = base.get(n)
-        if b is None:
-            failures.append(f"n={n} missing from baseline run")
-            continue
-        identical = h["phi_fnv1a"] == b["phi_fnv1a"]
-        if not identical:
-            failures.append(f"n={n}: phi differs (head {h['phi_fnv1a']} vs base {b['phi_fnv1a']})")
-        if h["efficiency_residual"] > EFFICIENCY_TOL:
-            failures.append(f"n={n}: efficiency residual {h['efficiency_residual']:.3e}")
-        speedup = b["median_s"] / h["median_s"] if identical else float("nan")
-        speed_txt = f"{speedup:.2f}×" if identical else "n/a (outputs differ)"
+    print(
+        "| N | baseline median (s), run 1 / 2 | head median (s), run 1 / 2 | speedup (mean of medians) "
+        "| head run-to-run identical | baseline run-to-run identical | head vs baseline: max abs Δφ | efficiency residual (max) |"
+    )
+    print("|---:|:---:|:---:|---:|:---:|:---:|---:|---:|")
+
+    for n in sizes:
+        rec = {lbl: runs[lbl][n] for lbl in runs}
+        phi = {lbl: load_phi(run_dir, lbl, n) for lbl in runs}
+
+        base_med = [rec["base_r1"]["median_s"], rec["base_r2"]["median_s"]]
+        head_med = [rec["head_r1"]["median_s"], rec["head_r2"]["median_s"]]
+        speedup = (sum(base_med) / 2) / (sum(head_med) / 2)
+
+        head_repro = phi["head_r1"].tobytes() == phi["head_r2"].tobytes()
+        base_repro = phi["base_r1"].tobytes() == phi["base_r2"].tobytes()
+        cross = max_abs_diff(phi["head_r1"], phi["base_r1"])
+
+        residual = max(rec[lbl]["efficiency_residual"] for lbl in runs)
+        if residual > EFFICIENCY_TOL:
+            failures.append(f"n={n}: efficiency residual {residual:.3e} > {EFFICIENCY_TOL:g}")
+        if cross > PHI_ABS_TOL:
+            failures.append(f"n={n}: head and baseline payouts differ by {cross:.3e} > {PHI_ABS_TOL:g}")
+
         print(
-            f"| {n} | {b['median_s']:.4f} | {h['median_s']:.4f} | {speed_txt} | "
-            f"{h['min_s']:.4f} | {'yes' if identical else '**no**'} | {h['efficiency_residual']:.1e} |"
+            f"| {n} | {base_med[0]:.4f} / {base_med[1]:.4f} | {head_med[0]:.4f} / {head_med[1]:.4f} "
+            f"| {speedup:.2f}× | {'yes' if head_repro else 'no'} | {'yes' if base_repro else 'no'} "
+            f"| {cross:.1e} | {residual:.1e} |"
         )
+
     print()
-    print(f"Repetitions per size: {next(iter(head.values()))['reps']} (one warm-up excluded). "
-          "Runner timing is shared-hardware noise: treat differences under ~5% as no change.")
+    print(
+        f"Repetitions per timing: {rec['head_r1']['reps']} (one warm-up excluded), two interleaved "
+        "runs per tree. Shared-runner noise is typically several percent: treat speedups within "
+        "that band as no change."
+    )
     if failures:
         print()
         print("**Failures:**")

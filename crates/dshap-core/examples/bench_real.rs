@@ -5,6 +5,10 @@
 //! `knn_shapley_with_utility` on the exact path, with no Sybil dedup. That is
 //! the path whose per-query sort the radix change replaces.
 //!
+//! With `--dump-dir <dir>` the final `phi` vector of every size is also written
+//! as little-endian f64 to `<dir>/phi_n<N>.f64`, so two builds can be compared
+//! numerically (max absolute difference), not only by checksum.
+//!
 //! For each training size it prints one JSON line with:
 //!   * median and minimum wall time over `--reps` runs (one warm-up run first),
 //!   * an FNV-1a checksum over the raw `f64` bits of `phi`, so two builds can be
@@ -104,6 +108,10 @@ fn main() {
         .parse()
         .expect("--reps must be an integer");
     assert!(reps >= 1, "--reps must be at least 1");
+    let dump_dir = arg(&args, "--dump-dir");
+    if let Some(dir) = &dump_dir {
+        fs::create_dir_all(dir).unwrap_or_else(|e| panic!("creating {dir}: {e}"));
+    }
 
     let (train_flat, n_all, cols) = load_csv(&train_path);
     let (query_flat, m, query_cols) = load_csv(&query_path);
@@ -156,6 +164,11 @@ fn main() {
         times.sort_by(|a, b| a.partial_cmp(b).expect("timings are finite"));
         let median = times[times.len() / 2];
         let min = times[0];
+        if let Some(dir) = &dump_dir {
+            let bytes: Vec<u8> = result.phi.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let path = format!("{dir}/phi_n{n}.f64");
+            fs::write(&path, bytes).unwrap_or_else(|e| panic!("writing {path}: {e}"));
+        }
         let efficiency_sum: f64 = result.phi.iter().sum();
         let residual = (efficiency_sum - result.nu_full).abs();
 
