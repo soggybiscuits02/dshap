@@ -12,6 +12,8 @@ ABIs**.
 
 ## [Unreleased]
 
+## [0.4.0] — 2026-12-11
+
 ### Added
 
 - `knn_shapley(..., query_weights=...)` (Python), `knn_shapley_weighted` (Rust),
@@ -46,9 +48,8 @@ ABIs**.
   `knn_shapley_abel_fast` takes one extra caller-owned scratch buffer.
   Measured on real data (ggplot2 diamonds, GitHub-hosted runner): exact-path
   median speedup 1.19–1.29× at N = 10k–53k, with payouts within 2.2e-19 of the
-  previous build. Payouts are **not** bit-reproducible run to run: the batch
-  reduction order varies with rayon scheduling, which predates this change. See
-  `docs/BENCHMARKS.md`.
+  previous build, so the output is **not** bit-identical to 0.3.0. Run-to-run
+  determinism comes from the fixed-block reduction above. See `docs/BENCHMARKS.md`.
 
 ## [0.3.0] — 2026-12-12
 
