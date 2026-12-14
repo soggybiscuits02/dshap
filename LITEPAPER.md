@@ -296,6 +296,13 @@ invalidated; if rejected, the challenger's bond is forfeited to the submitter
 and the dataset is finalized. Roots are immutable per registration — a
 corrected dataset must be registered as a new record.
 
+Bonds are paid by pull, not push. Every settlement credits `claimableBonds`,
+and the owner calls `withdrawBonds()`. A receiver whose `receive` reverts
+therefore cannot block a lifecycle transition; it can only fail its own
+withdrawal. If the resolver never answers, anyone may call `abandonChallenge`
+after the resolution deadline. Both bonds are credited back to their owners and
+the dataset becomes valid again.
+
 `isValidDataset(datasetId, expectedRoot)` returns `true` **only** when
 `finalized && !invalidated && !challenged && root == expectedRoot`. Claims
 against a root still inside its challenge window revert with

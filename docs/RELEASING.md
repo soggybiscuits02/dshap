@@ -77,13 +77,15 @@ to the parent escrow. See `docs/SECURITY.md` §§10–12.
 
 ## 3. The Noir circuit
 
-The circuit lives at `zk/shapley_derivation/src/main.nr`; its witness generator
-is `crates/dshap-core/src/zk.rs`. It compiles and its witness test passes, but no
-on-chain verifier is committed yet:
+**Status: the derivation circuit does not compile** (checked under noir_wasm
+1.0.0: undefined `keccak256` and `MAX_PROOF_DEPTH`, Field comparisons, duplicate
+definitions). The steps below are the intended flow, not a working release path.
+Do not run them as a release step until the circuit compiles. The anonymous-claim
+circuit is `zk/src`, which does compile under noir_wasm 1.0.0.
 
 ```bash
 cd zk/shapley_derivation
-nargo compile
+nargo compile                                   # currently fails
 bb write_vk -b ./target/shapley_derivation.json -o ./target/
 bb contract -k ./target/vk -o ./target/contract
 cp ./target/contract/UltraVerifier.sol ../../contracts/src/UltraVerifier.sol

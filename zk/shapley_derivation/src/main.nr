@@ -65,10 +65,12 @@ pub fn main(
 
             // Walk the Merkle proof up to payout_root
             let mut current = leaves[i];
-            let proof_len = proof_lengths[i] as u32;
+            // Walk only this leaf's own proof. `proof_lengths[i]` is this leaf's
+            // length; comparing against the array itself is a type error.
+            let proof_len = proof_lengths[i];
 
             for j in 0..MAX_PROOF_DEPTH {
-                if j < proof_lengths {
+                if (j as Field) < proof_len {
                     let sibling = proofs[i][j];
                     // OZ sorted-pair hashing: keccak256(min(a,b) || max(a,b))
                     // In Noir, we compare field elements as integers via comparison
