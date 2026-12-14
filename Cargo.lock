@@ -609,6 +609,7 @@ dependencies = [
  "ark-bn254",
  "ark-ff",
  "light-poseidon",
+ "serde_json",
  "sha2",
  "sha3",
  "stylus-sdk",
