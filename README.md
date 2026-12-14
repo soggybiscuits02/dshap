@@ -204,7 +204,7 @@ extension from source or take the wheels attached to the GitHub release.
 The version is hand-edited in three places (`pyproject.toml`, the Cargo
 workspace, `CHANGELOG.md`) and checked by `tests/test_release_metadata.py` before
 a tag can exist. The procedure is in [`docs/RELEASING.md`](docs/RELEASING.md);
-`./scripts/release.sh v0.3.0` drives it.
+`./scripts/release.sh v0.4.0` drives it.
 
 ### On-chain deployment
 
@@ -366,7 +366,7 @@ valuation engine is neutral with respect to what $Q$ contains.
 
 ## Status
 
-Pre-1.0 (`0.3.0`). While the version is `0.x`, the `dshap` Python public
+Pre-1.0 (`0.4.0`). While the version is `0.x`, the `dshap` Python public
 surface — CLI commands, `JobSpec`/`run_job`, helper signatures — may change in a
 minor release; [`CHANGELOG.md`](CHANGELOG.md) records every break.
 

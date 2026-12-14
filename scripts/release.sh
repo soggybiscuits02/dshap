@@ -4,7 +4,7 @@
 # Standardized flow: tag -> run full verification -> GitHub Release.
 #
 # Usage (from repo root):
-#   ./scripts/release.sh v0.3.0
+#   ./scripts/release.sh v0.4.0
 #
 # Prerequisites:
 #   - git remote `origin` configured
@@ -15,7 +15,7 @@ set -euo pipefail
 
 if [[ $# -ne 1 ]]; then
     echo "Usage: $0 <tag>" >&2
-    echo "  e.g. $0 v0.3.0" >&2
+    echo "  e.g. $0 v0.4.0" >&2
     exit 1
 fi
 
