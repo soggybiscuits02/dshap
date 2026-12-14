@@ -63,6 +63,12 @@ contract DatasetRegistry is Ownable, ReentrancyGuard {
     mapping(bytes32 => DatasetRecord) public datasets;
     mapping(bytes32 => mapping(address => bool)) private _rootSeenForSubmitter;
 
+    /// @notice Bond amounts owed to each account, withdrawn with `withdrawBonds`.
+    /// @dev Pull, not push. A push transfer that reverts (a contract whose
+    ///      `receive` rejects ETH) would revert the whole lifecycle transition,
+    ///      so a single hostile recipient could freeze a dataset in `Challenged`.
+    mapping(address => uint256) public claimableBonds;
+
     event DatasetRegistered(
         bytes32 indexed datasetId,
         bytes32 indexed root,
@@ -90,6 +96,7 @@ contract DatasetRegistry is Ownable, ReentrancyGuard {
     );
     event BondRefunded(bytes32 indexed datasetId, address indexed submitter, uint256 amount);
     event BondForfeited(bytes32 indexed datasetId, address indexed recipient, uint256 amount);
+    event BondWithdrawn(address indexed account, uint256 amount);
 
     error InvalidRoot();
     error ChallengeDurationTooShort();
@@ -103,10 +110,11 @@ contract DatasetRegistry is Ownable, ReentrancyGuard {
     error ChallengeWindowClosed();
     error NotChallenged();
     error OnlyResolver();
-    error NotChallenger();
+    error NotChallenger(); // retained for ABI stability; no longer raised
     error ResolutionWindowActive();
     error TransferFailed();
     error ZeroAddress();
+    error NothingToWithdraw();
 
     constructor(
         uint256 _minChallengeDuration,
@@ -195,8 +203,7 @@ contract DatasetRegistry is Ownable, ReentrancyGuard {
         if (bond != 0) {
             record.bondAmount = 0;
             address submitter = record.submitter;
-            (bool ok, ) = payable(submitter).call{value: bond}("");
-            if (!ok) revert TransferFailed();
+            _credit(submitter, bond);
             emit BondRefunded(datasetId, submitter, bond);
         }
     }
@@ -232,8 +239,7 @@ contract DatasetRegistry is Ownable, ReentrancyGuard {
             if (submitterBond != 0) {
                 record.bondAmount = 0;
                 address challenger = record.challenger;
-                (bool ok, ) = payable(challenger).call{value: submitterBond}("");
-                if (!ok) revert TransferFailed();
+                _credit(challenger, submitterBond);
                 emit BondForfeited(datasetId, challenger, submitterBond);
             }
 
@@ -242,8 +248,7 @@ contract DatasetRegistry is Ownable, ReentrancyGuard {
             if (challengerBond != 0) {
                 record.challengerBond = 0;
                 address challenger = record.challenger;
-                (bool ok, ) = payable(challenger).call{value: challengerBond}("");
-                if (!ok) revert TransferFailed();
+                _credit(challenger, challengerBond);
             }
         } else {
             record.state = RecordState.Finalized;
@@ -255,8 +260,7 @@ contract DatasetRegistry is Ownable, ReentrancyGuard {
             if (challengerBond != 0) {
                 record.challengerBond = 0;
                 address submitter = record.submitter;
-                (bool ok, ) = payable(submitter).call{value: challengerBond}("");
-                if (!ok) revert TransferFailed();
+                _credit(submitter, challengerBond);
                 emit BondForfeited(datasetId, submitter, challengerBond);
             }
 
@@ -265,8 +269,7 @@ contract DatasetRegistry is Ownable, ReentrancyGuard {
             if (submitterBond != 0) {
                 record.bondAmount = 0;
                 address submitter = record.submitter;
-                (bool ok, ) = payable(submitter).call{value: submitterBond}("");
-                if (!ok) revert TransferFailed();
+                _credit(submitter, submitterBond);
                 emit BondRefunded(datasetId, submitter, submitterBond);
             }
         }
@@ -282,9 +285,10 @@ contract DatasetRegistry is Ownable, ReentrancyGuard {
      *      the record would remain `Challenged`, which makes `isValidDataset`
      *      false and reverts every legitimate claim on that dataset.
      *
-     *      Only the challenger may withdraw (the submitter must not be able to
-     *      cancel a challenge against itself), and only after the deadline. Both
-     *      bonds are refunded -- the outcome is neutral, because nobody
+     *      Anyone may call this after the deadline. The bonds still go to their
+     *      owners, so a third party gains nothing, but a challenger that never
+     *      calls cannot hold the dataset hostage. Both bonds are credited for
+     *      pull-withdrawal -- the outcome is neutral, because nobody
      *      adjudicated -- and the record returns to `Finalized`.
      *
      *      Griefing cost is unchanged: opening a challenge already costs
@@ -295,7 +299,6 @@ contract DatasetRegistry is Ownable, ReentrancyGuard {
         DatasetRecord storage record = datasets[datasetId];
         if (record.registeredAt == 0) revert DatasetNotFound();
         if (record.state != RecordState.Challenged) revert NotChallenged();
-        if (msg.sender != record.challenger) revert NotChallenger();
         if (block.timestamp <= record.challengeDeadline) revert ResolutionWindowActive();
 
         record.state = RecordState.Finalized;
@@ -309,16 +312,31 @@ contract DatasetRegistry is Ownable, ReentrancyGuard {
 
         if (submitterBond != 0) {
             address submitter = record.submitter;
-            (bool ok, ) = payable(submitter).call{value: submitterBond}("");
-            if (!ok) revert TransferFailed();
+            _credit(submitter, submitterBond);
             emit BondRefunded(datasetId, submitter, submitterBond);
         }
         if (challengerBond != 0) {
             address challenger = record.challenger;
-            (bool ok, ) = payable(challenger).call{value: challengerBond}("");
-            if (!ok) revert TransferFailed();
+            _credit(challenger, challengerBond);
             emit BondRefunded(datasetId, challenger, challengerBond);
         }
+    }
+
+    /**
+     * @notice Withdraw bonds credited to the caller.
+     * @dev Checks-effects-interactions: the balance is zeroed before the call.
+     */
+    function withdrawBonds() external nonReentrant {
+        uint256 amount = claimableBonds[msg.sender];
+        if (amount == 0) revert NothingToWithdraw();
+        claimableBonds[msg.sender] = 0;
+        (bool ok, ) = payable(msg.sender).call{value: amount}("");
+        if (!ok) revert TransferFailed();
+        emit BondWithdrawn(msg.sender, amount);
+    }
+
+    function _credit(address account, uint256 amount) private {
+        claimableBonds[account] += amount;
     }
 
     /**

@@ -155,6 +155,9 @@ contract DatasetRegistryTest is Test {
         vm.prank(otherSubmitter);
         registry.finalizeDataset(id);
 
+        assertEq(registry.claimableBonds(submitter), MIN_BOND);
+        vm.prank(submitter);
+        registry.withdrawBonds();
         assertEq(submitter.balance, before + MIN_BOND);
         (
             bytes32 root,
@@ -259,6 +262,8 @@ contract DatasetRegistryTest is Test {
         vm.prank(owner);
         registry.resolveChallenge(id, true);
 
+        vm.prank(challenger);
+        registry.withdrawBonds();
         assertEq(challenger.balance, before + 2 * MIN_BOND);
         assertFalse(registry.isValidDataset(id, ROOT));
 
@@ -284,6 +289,8 @@ contract DatasetRegistryTest is Test {
         vm.prank(owner);
         registry.resolveChallenge(id, false);
 
+        vm.prank(submitter);
+        registry.withdrawBonds();
         assertEq(submitter.balance, before + 2 * MIN_BOND);
         assertTrue(registry.isValidDataset(id, ROOT));
 
@@ -392,6 +399,8 @@ contract DatasetRegistryTest is Test {
         uint256 before = submitter.balance;
         registry.finalizeDataset(id);
 
+        vm.prank(submitter);
+        registry.withdrawBonds();
         assertEq(submitter.balance, before + bond);
         assertTrue(registry.isValidDataset(id, root));
         assertFalse(registry.isValidDataset(id, wrongRoot));
@@ -418,6 +427,12 @@ contract DatasetRegistryTest is Test {
         vm.prank(challenger);
         registry.abandonChallenge(id);
 
+        assertEq(registry.claimableBonds(submitter), MIN_BOND);
+        assertEq(registry.claimableBonds(challenger), MIN_BOND);
+        vm.prank(submitter);
+        registry.withdrawBonds();
+        vm.prank(challenger);
+        registry.withdrawBonds();
         assertEq(submitter.balance, submitterBefore + MIN_BOND);
         assertEq(challenger.balance, challengerBefore + MIN_BOND);
 
@@ -428,34 +443,68 @@ contract DatasetRegistryTest is Test {
         registry.abandonChallenge(id);
     }
 
-    function test_only_the_challenger_may_abandon() public {
+    /// Expiry is permissionless after the deadline. The bonds still go to their
+    /// owners, so a third party gains nothing, but no party can hold the dataset
+    /// hostage by refusing to call.
+    function test_anyone_may_expire_an_unresolved_challenge_after_the_deadline() public {
         bytes32 id = _registerAndChallenge(submitter, challenger);
         vm.warp(block.timestamp + MIN_DURATION + 1);
 
-        vm.expectRevert(DatasetRegistry.NotChallenger.selector);
         vm.prank(otherSubmitter);
         registry.abandonChallenge(id);
 
-        // The submitter must not be able to dismiss a challenge against itself.
-        vm.expectRevert(DatasetRegistry.NotChallenger.selector);
-        vm.prank(submitter);
+        assertEq(registry.claimableBonds(submitter), MIN_BOND);
+        assertEq(registry.claimableBonds(challenger), MIN_BOND);
+        assertEq(registry.claimableBonds(otherSubmitter), 0);
+        assertTrue(registry.isValidDataset(id, ROOT));
+    }
+
+    /// A challenger contract whose `receive` reverts used to make `abandonChallenge`
+    /// revert on its own refund, leaving the dataset `Challenged` forever. With pull
+    /// credits the expiry succeeds and only that contract's withdrawal fails.
+    function test_reverting_challenger_cannot_block_expiry() public {
+        RejectingReceiver rejecter = new RejectingReceiver();
+        vm.deal(address(rejecter), 10 ether);
+        bytes32 id = _register(submitter);
+        vm.warp(block.timestamp + MIN_DURATION / 2);
+        vm.prank(address(rejecter));
+        registry.challengeDataset{value: MIN_BOND}(id, keccak256("fraud"));
+
+        vm.warp(block.timestamp + MIN_DURATION + 1);
+        vm.prank(otherSubmitter);
         registry.abandonChallenge(id);
 
-        (
-            ,
-            ,
-            ,
-            uint256 deadline,
-            ,
-            DatasetRegistry.RecordState state,
-            address recordedChallenger,
-            uint256 challengerBond
-        ) = registry.datasets(id);
-        assertTrue(uint8(state) == uint8(DatasetRegistry.RecordState.Challenged));
-        assertEq(recordedChallenger, challenger);
-        assertEq(challengerBond, MIN_BOND);
-        // The resolution deadline was set at challenge time and has just passed.
-        assertEq(deadline + 1, block.timestamp);
+        assertTrue(registry.isValidDataset(id, ROOT));
+        vm.prank(address(rejecter));
+        vm.expectRevert(DatasetRegistry.TransferFailed.selector);
+        registry.withdrawBonds();
+        // The submitter's share is unaffected by the rejecter.
+        vm.prank(submitter);
+        registry.withdrawBonds();
+        assertEq(registry.claimableBonds(submitter), 0);
+    }
+
+    /// A submitter contract that rejects ETH must not be able to block resolution.
+    function test_reverting_submitter_cannot_block_resolution() public {
+        RejectingReceiver rejecter = new RejectingReceiver();
+        vm.deal(address(rejecter), 10 ether);
+        vm.prank(address(rejecter));
+        bytes32 id = registry.registerDataset{value: MIN_BOND}(ROOT, MIN_DURATION);
+        vm.warp(block.timestamp + MIN_DURATION / 2);
+        vm.prank(challenger);
+        registry.challengeDataset{value: MIN_BOND}(id, keccak256("fraud"));
+
+        vm.prank(owner);
+        registry.resolveChallenge(id, false);
+
+        assertTrue(registry.isValidDataset(id, ROOT));
+        assertEq(registry.claimableBonds(address(rejecter)), 2 * MIN_BOND);
+    }
+
+    function test_withdraw_with_nothing_owed_reverts() public {
+        vm.expectRevert(DatasetRegistry.NothingToWithdraw.selector);
+        vm.prank(otherSubmitter);
+        registry.withdrawBonds();
     }
 
     function test_resolver_can_still_adjudicate_before_abandonment() public {
@@ -508,5 +557,12 @@ contract DatasetRegistryTest is Test {
         vm.expectRevert(DatasetRegistry.DatasetAlreadyExists.selector);
         vm.prank(submitter);
         registry.registerDataset{value: MIN_BOND}(ROOT, MIN_DURATION);
+    }
+}
+
+/// Accepts no ETH: used to model a counterparty whose receive path always fails.
+contract RejectingReceiver {
+    receive() external payable {
+        revert("no eth");
     }
 }
