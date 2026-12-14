@@ -214,11 +214,26 @@ puts 47% of query weight on the rare queries, and the other seeds put 11–17%.
   Maximum residual 6.7e-16 across all seeds.
 
 What this shows: the weighted efficiency identity holds for each scheme. Neither
-weighting reaches the 4–8× target on this data. Weighting by distance to the
-training pool does better than weighting by distance among validation queries,
-but the effect is smaller than the target. A larger effect would need a different
-scheme, or a different k or power. That search was not run here. Tuning k or
-power on this benchmark would also be fitting to the test.
+spec weighting reaches the 4–8× target on this data.
+
+**Upper bound, measured directly.** Putting all query weight on the 50 rare
+queries (uniform among them, zero on the common queries) gives a rare-manifold
+payout share of **30.4% ± 6.2** (5 seeds; per seed 20.1%–39.3%). Relative to the
+uniform baseline, that is about **7.5×** on average (5.9×–8.4× per seed). So the
+4–8× band is reachable on this benchmark, but only at extreme weight
+concentration. This is a single oracle point, not a curve. The rare-query weight
+needed for 4× was not measured.
+
+*Correction to an earlier draft.* The draft estimated the rare-query payout share
+at 22% (and so a 5.4× ceiling) by solving two linear equations: uniform and
+training-scarcity. That estimate is invalid. It assumes the rare queries'
+conditional payout share is the same under both schemes, but scarcity weights
+concentrate on the most isolated rare queries, which have a higher share. The
+direct measurement above replaces it.
+
+**Target status: open.** Not met by any spec weighting. The direct bound shows the
+band is not structurally unreachable. Whether to call the 4–8× target met, missed,
+or out of scope is a decision for the authors, not for this benchmark.
 
 Ties: the diamonds table has 436 exact duplicate feature rows in the training pool.
 The brute-force check uses the kernel's tie rule (row index). An earlier version of
