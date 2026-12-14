@@ -110,9 +110,7 @@ def _targets(values: npt.ArrayLike, name: str) -> npt.NDArray[np.float64]:
     return value
 
 
-def _first_seen_unique_mask(
-    x: npt.NDArray[np.float64], eps: float
-) -> npt.NDArray[np.bool_]:
+def _first_seen_unique_mask(x: npt.NDArray[np.float64], eps: float) -> npt.NDArray[np.bool_]:
     """Mark the first-seen representative of every near-duplicate cluster.
 
     ``True`` means the row is kept. This mirrors ``filter_first_seen_unique_fast``
@@ -295,14 +293,118 @@ def _additive_shapley(
     labels: npt.NDArray[Any],
     query_labels: npt.NDArray[Any],
     k: int,
+    query_weights: npt.NDArray[np.float64] | None = None,
 ) -> npt.NDArray[np.float64]:
-    """Closed form for ``N < K``: every row is always a neighbour."""
+    """Closed form for ``N < K``: every row is always a neighbour.
+
+    With ``query_weights`` the per-label mass is the sum of the weights of the
+    queries carrying that label, instead of their count divided by ``M``.
+    """
     n_queries = int(query_labels.shape[0])
-    unique, counts = np.unique(query_labels, return_counts=True)
     phi = np.zeros(int(labels.shape[0]), dtype=np.float64)
-    for label, count in zip(unique, counts, strict=True):
-        phi += (labels == label) * (float(count) / (n_queries * k))
+    if query_weights is None:
+        unique, counts = np.unique(query_labels, return_counts=True)
+        for label, count in zip(unique, counts, strict=True):
+            phi += (labels == label) * (float(count) / (n_queries * k))
+        return phi
+    for label in np.unique(query_labels):
+        mass = float(query_weights[query_labels == label].sum())
+        phi += (labels == label) * (mass / k)
     return phi
+
+
+def _validate_query_weights(weights: npt.ArrayLike, m: int) -> npt.NDArray[np.float64]:
+    """Check ``query_weights``: one finite, non-negative weight per query, summing to 1."""
+    arr = np.asarray(weights, dtype=np.float64)
+    if arr.ndim != 1 or arr.shape[0] != m:
+        raise KNNShapleyError(f"query_weights must have shape ({m},), got {tuple(arr.shape)}")
+    if not np.all(np.isfinite(arr)) or np.any(arr < 0.0):
+        raise KNNShapleyError("query_weights must be finite and non-negative")
+    total = float(arr.sum())
+    if abs(total - 1.0) > 1e-9:
+        raise KNNShapleyError(f"query_weights must sum to 1, got {total!r}")
+    return arr
+
+
+def compute_training_scarcity_weights(
+    x_val: npt.ArrayLike,
+    x_train: npt.ArrayLike,
+    k: int = 10,
+    power: float = 2.0,
+) -> npt.NDArray[np.float64]:
+    """Query weights proportional to how far each query sits from the training data.
+
+    Query ``q`` gets score ``d_q ** power``, where ``d_q`` is its mean euclidean
+    distance to its ``k`` nearest rows of ``x_train``. Queries in sparse regions of
+    the training set score high. The scores are normalised to sum to 1.
+
+    Unlike :func:`compute_inverse_density_weights`, this uses the training set,
+    not the validation set, to measure isolation. ``power=0`` gives uniform
+    weights. If every score is zero, uniform ``1/M`` weights are returned.
+    """
+    if k < 1:
+        raise KNNShapleyError(f"k must be >= 1, got {k}")
+    if not np.isfinite(power) or power < 0.0:
+        raise KNNShapleyError(f"power must be finite and >= 0, got {power}")
+    q = _as_2d(x_val, "x_val").astype(np.float64)
+    xt = _as_2d(x_train, "x_train").astype(np.float64)
+    if q.shape[1] != xt.shape[1]:
+        raise KNNShapleyError(
+            f"feature dimensions differ: x_val {q.shape[1]}, x_train {xt.shape[1]}"
+        )
+    n_train = xt.shape[0]
+    if k > n_train:
+        raise KNNShapleyError(f"k={k} exceeds the {n_train} training rows")
+    m = q.shape[0]
+    train_sq = np.einsum("ij,ij->i", xt, xt)
+    mean_dist = np.empty(m, dtype=np.float64)
+    chunk = 1024
+    for start in range(0, m, chunk):
+        stop = min(start + chunk, m)
+        block = q[start:stop]
+        d2 = np.einsum("ij,ij->i", block, block)[:, None] - 2.0 * (block @ xt.T) + train_sq[None, :]
+        np.maximum(d2, 0.0, out=d2)
+        nearest = np.partition(d2, k - 1, axis=1)[:, :k]
+        mean_dist[start:stop] = np.sqrt(nearest).mean(axis=1)
+    scores = mean_dist**power
+    total = float(scores.sum())
+    if not np.isfinite(total) or total <= 0.0:
+        return np.full(m, 1.0 / m, dtype=np.float64)
+    return scores / total
+
+
+def compute_inverse_density_weights(x_val: npt.ArrayLike, k: int = 5) -> npt.NDArray[np.float64]:
+    """Query weights proportional to each query's mean distance to its neighbours.
+
+    Each query ``q`` is scored by the mean euclidean distance to its ``k``
+    nearest *other* queries in the validation set (self excluded). Sparse,
+    isolated queries score high; queries in dense clusters score low. The
+    scores are normalised to sum to 1, ready for ``knn_shapley(query_weights=...)``.
+
+    If every score is zero (all queries identical) the uniform weights ``1/M``
+    are returned. A single query gets weight 1.
+    """
+    if k < 1:
+        raise KNNShapleyError(f"k must be >= 1, got {k}")
+    q = _as_2d(x_val, "x_val").astype(np.float64)
+    m = q.shape[0]
+    if m == 1:
+        return np.ones(1, dtype=np.float64)
+    kk = min(k, m - 1)
+    norms = np.einsum("ij,ij->i", q, q)
+    mean_dist = np.empty(m, dtype=np.float64)
+    chunk = 1024
+    for start in range(0, m, chunk):
+        stop = min(start + chunk, m)
+        d2 = norms[start:stop, None] - 2.0 * (q[start:stop] @ q.T) + norms[None, :]
+        np.maximum(d2, 0.0, out=d2)
+        d2[np.arange(stop - start), np.arange(start, stop)] = np.inf
+        nearest = np.partition(d2, kk - 1, axis=1)[:, :kk]
+        mean_dist[start:stop] = np.sqrt(nearest).mean(axis=1)
+    total = float(mean_dist.sum())
+    if not np.isfinite(total) or total <= 0.0:
+        return np.full(m, 1.0 / m, dtype=np.float64)
+    return mean_dist / total
 
 
 def rust_backend_available() -> bool:
@@ -346,6 +448,7 @@ def _knn_shapley_via_rust(
     seed: int,
     sybil_epsilon: float | None,
     score_clamp: float | None,
+    query_weights: npt.NDArray[np.float64] | None = None,
 ) -> KNNShapleyResult:
     """Evaluate the discrete kernel through ``dshap-core``.
 
@@ -377,6 +480,7 @@ def _knn_shapley_via_rust(
             sybil_epsilon,
             None,
             score_clamp,
+            *([] if query_weights is None else [query_weights.tolist()]),
         )
     except ValueError as exc:
         # The extension raises PyValueError (via DshapCoreError) for input
@@ -412,6 +516,7 @@ def knn_shapley(
     utility: Utility = "discrete",
     sybil_epsilon: float | None = None,
     score_clamp: float | None = None,
+    query_weights: npt.ArrayLike | None = None,
     backend: Backend = "numpy",
 ) -> KNNShapleyResult:
     """Compute exact KNN-Shapley values for every training row.
@@ -453,6 +558,13 @@ def knn_shapley(
             contributing >3x the median is almost always poisoned data or
             label leakage, not genuine utility — reject early rather than
             publishing a fake LARP result. Set to ``None`` to disable.
+        query_weights: Optional per-query weights ``w_q >= 0`` with
+            ``sum(w_q) == 1``, shape ``(M,)``. The value is then
+            ``phi = sum_q w_q * phi_q``, so efficiency becomes
+            ``sum(phi) == sum_q w_q * nu_q(D_unique)`` (reported as ``nu_full``).
+            ``None`` is the uniform ``1/M`` average. Use
+            :func:`compute_inverse_density_weights` to up-weight sparse queries.
+            Cannot be combined with ``max_queries`` subsampling.
         backend: ``"numpy"`` (default) or ``"rust"``. The Rust backend runs
             the same kernel from ``dshap-core`` via the ``dshap-python``
             extension and implements the discrete utility kernel only. It
@@ -509,6 +621,12 @@ def knn_shapley(
     if precision not in ("float32", "float64"):
         raise KNNShapleyError(f"precision must be 'float32' or 'float64', got {precision!r}")
 
+    weights: npt.NDArray[np.float64] | None = None
+    if query_weights is not None:
+        weights = _validate_query_weights(query_weights, m)
+        if max_queries is not None and max_queries < m:
+            raise KNNShapleyError("query_weights cannot be combined with max_queries subsampling")
+
     if max_queries is not None and max_queries < m:
         if max_queries < 1:
             raise KNNShapleyError(f"max_queries must be positive, got {max_queries}")
@@ -524,11 +642,15 @@ def knn_shapley(
 
     if n < k:
         if discrete:
-            phi = _additive_shapley(y, y_query, k)
+            phi = _additive_shapley(y, y_query, k, weights)
         else:
             phi = np.zeros(n, dtype=np.float64)
             for qi in range(m):
-                phi += _utility_vector(utility, y, float(y_query[qi])) / (m * k)
+                vec = _utility_vector(utility, y, float(y_query[qi]))
+                if weights is None:
+                    phi += vec / (m * k)
+                else:
+                    phi += vec * (float(weights[qi]) / k)
         phi = _apply_score_clamp(phi, score_clamp)
         return KNNShapleyResult(
             phi=phi,
@@ -563,15 +685,14 @@ def knn_shapley(
             seed=seed,
             sybil_epsilon=sybil_epsilon,
             score_clamp=score_clamp,
+            query_weights=weights,
         )
     ratios = knn_ratio_vector(n, k)
     x_norm = np.einsum("ij,ij->i", x, x)
     # Deduplication is a property of the training set, not of a query: compute
     # it once. Clones are removed from the game entirely, exactly as
     # `filter_first_seen_unique_fast` does in the Rust kernel.
-    unique_mask = (
-        _first_seen_unique_mask(x, sybil_epsilon) if sybil_epsilon is not None else None
-    )
+    unique_mask = _first_seen_unique_mask(x, sybil_epsilon) if sybil_epsilon is not None else None
 
     phi_sum = np.zeros(n, dtype=np.float64)
     full_total = 0.0
@@ -579,6 +700,7 @@ def knn_shapley(
         stop = min(start + batch, m)
         q = q_all[start:stop]
         y_batch = y_query[start:stop]
+        w_batch = None if weights is None else weights[start:stop]
 
         # Ranking by dot product is NOT ranking by distance unless every row has
         # the same norm; expand ||x - q||^2 in place instead.
@@ -608,6 +730,7 @@ def knn_shapley(
             # game the Shapley values were computed on -- which is what keeps
             # Efficiency exact instead of leaking the clones' share.
             for qi_local in range(stop - start):
+                scale_q = 1.0 if w_batch is None else float(w_batch[qi_local])
                 col_order = order32[:, qi_local]
                 positions = np.flatnonzero(unique_mask[col_order])
                 rows = col_order[positions]
@@ -621,13 +744,16 @@ def knn_shapley(
                     stack[:-1] = np.cumsum(difference[::-1])[::-1] + base
                 stack[-1] = base
 
-                phi_sum[rows] += stack
+                phi_sum[rows] += stack * scale_q
                 kk = min(k, m_u)
-                full_total += float(utils_col[:kk].sum() / kk)
+                full_total += scale_q * float(utils_col[:kk].sum() / kk)
             del distance, order, indicators
         else:
             # The full coalition uses the K nearest neighbours for every query.
-            full_total += float(indicators[:k].sum() / k)
+            if w_batch is None:
+                full_total += float(indicators[:k].sum() / k)
+            else:
+                full_total += float(np.dot(indicators[:k].sum(axis=0) / k, w_batch))
             base = indicators[-1] / n
 
             difference = indicators[:-1] - indicators[1:]
@@ -640,13 +766,20 @@ def knn_shapley(
             stack[:-1] = values
             del difference, values
 
+            if w_batch is not None:
+                stack = stack * w_batch[None, :]
             phi_sum += np.bincount(
                 order32.reshape(-1),
                 weights=stack.reshape(-1),
                 minlength=n,
             )
 
-    phi = _apply_score_clamp(phi_sum / m, score_clamp)
+    if weights is None:
+        phi = _apply_score_clamp(phi_sum / m, score_clamp)
+        nu_full = full_total / m
+    else:
+        phi = _apply_score_clamp(phi_sum, score_clamp)
+        nu_full = full_total
     return KNNShapleyResult(
         phi=phi,
         n=n,
@@ -655,6 +788,6 @@ def knn_shapley(
         query_batch_size=batch,
         estimated_peak_bytes=int(n * batch * (dtype.itemsize + _BYTES_PER_CELL)),
         branch="recurrence",
-        nu_full=full_total / m,
+        nu_full=nu_full,
         utility=_utility_name(utility),
     )

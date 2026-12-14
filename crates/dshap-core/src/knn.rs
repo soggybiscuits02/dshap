@@ -250,6 +250,79 @@ pub fn unpack_index(key: u64) -> usize {
     (key & 0xFFFF_FFFF) as usize
 }
 
+/// Below this many keys, 256-bucket histograms cost more than a comparison sort
+/// saves, so small games keep `sort_unstable`.
+const RADIX_MIN_LEN: usize = 256;
+
+/// Sort packed keys in place, producing exactly the order `keys.sort_unstable()`
+/// would produce, in linear time per pass.
+///
+/// Precondition: `keys[i]` was packed from row index `i`, in ascending order, so
+/// the low 32 bits strictly increase along the slice. Under that precondition a
+/// *stable* sort on the high 32 bits (the f32 distance bits, which are monotone
+/// for non-negative floats) yields the same permutation as sorting the full
+/// 64-bit key: ties on distance are already in ascending index order, and the
+/// keys are unique because the indices are.
+///
+/// `scratch` must be at least `keys.len()` long; its contents are overwritten.
+/// The four 8-bit histograms are built in one read pass (4 KiB on the stack). A
+/// pass whose digit is identical for every key is an identity permutation and is
+/// skipped.
+pub fn radix_sort_packed_keys(keys: &mut [u64], scratch: &mut [u64]) {
+    let n = keys.len();
+    if n < RADIX_MIN_LEN {
+        keys.sort_unstable();
+        return;
+    }
+    debug_assert!(scratch.len() >= n, "scratch shorter than keys");
+    debug_assert!(
+        keys.windows(2).all(|w| unpack_index(w[0]) < unpack_index(w[1])),
+        "radix precondition violated: indices must be strictly ascending"
+    );
+    let scratch = &mut scratch[..n];
+
+    let mut counts = [[0u32; 256]; 4];
+    for &key in keys.iter() {
+        let hi = key >> 32;
+        counts[0][(hi & 0xFF) as usize] += 1;
+        counts[1][((hi >> 8) & 0xFF) as usize] += 1;
+        counts[2][((hi >> 16) & 0xFF) as usize] += 1;
+        counts[3][((hi >> 24) & 0xFF) as usize] += 1;
+    }
+
+    // `data_in_keys` tracks which buffer holds the current order (ping-pong).
+    let mut data_in_keys = true;
+    for (pass, hist) in counts.iter_mut().enumerate() {
+        if hist.iter().any(|&c| c as usize == n) {
+            continue; // every key shares this digit: nothing to move
+        }
+        let shift = 32 + 8 * pass as u32;
+        let mut offset = 0u32;
+        for slot in hist.iter_mut() {
+            let count = *slot;
+            *slot = offset;
+            offset += count;
+        }
+        if data_in_keys {
+            for &key in keys.iter() {
+                let bucket = ((key >> shift) & 0xFF) as usize;
+                scratch[hist[bucket] as usize] = key;
+                hist[bucket] += 1;
+            }
+        } else {
+            for &key in scratch.iter() {
+                let bucket = ((key >> shift) & 0xFF) as usize;
+                keys[hist[bucket] as usize] = key;
+                hist[bucket] += 1;
+            }
+        }
+        data_in_keys = !data_in_keys;
+    }
+    if !data_in_keys {
+        keys.copy_from_slice(scratch);
+    }
+}
+
 /// Exact first-seen deduplication in O(N log N) via norm-window pruning.
 ///
 /// Mathematically identical to brute-force O(N^2 * D) pairwise checking:
@@ -352,8 +425,9 @@ pub fn knn_shapley_abel_fast(
     ratio: &[f64],
     k: usize,
     frontier_l: Option<usize>,
-    keys_buf: &mut [u64],  // reusable per-thread buffer, at least n_u long
-    s_buf: &mut [f64],     // reusable per-thread buffer, at least n_u long
+    keys_buf: &mut [u64],    // reusable per-thread buffer, at least n_u long
+    scratch_buf: &mut [u64], // reusable radix ping-pong buffer, at least n_u long
+    s_buf: &mut [f64],       // reusable per-thread buffer, at least n_u long
     local_phi: &mut [f64], // per-thread Shapley accumulator of length n_u
 ) {
     let n_u = q_dists.len();
@@ -378,8 +452,9 @@ pub fn knn_shapley_abel_fast(
     let l_cutoff = frontier_l.unwrap_or(n_u).clamp(1, n_u);
 
     if l_cutoff >= n_u {
-        // 100% EXACT MODE: branchless u64 register sort, zero indirect lookups.
-        keys.sort_unstable();
+        // 100% EXACT MODE: keys are packed in ascending index order, so the
+        // stable radix sort reproduces `sort_unstable` bit for bit.
+        radix_sort_packed_keys(keys, &mut scratch_buf[..n_u]);
 
         let last_idx = unpack_index(keys[n_u - 1]);
         s_buf[n_u - 1] = train_u_utilities[last_idx] / (n_u as f64);
@@ -463,15 +538,20 @@ fn additive_shapley(
     query_targets: &[f64],
     k: usize,
     kernel: UtilityKernel,
+    query_weights: Option<&[f64]>,
 ) -> Vec<f64> {
     let n = train_targets.len();
     let n_queries = query_targets.len();
     let mut phi = vec![0.0f64; n];
     let kf = k as f64;
     let nqf = n_queries as f64;
-    for &yq in query_targets {
+    for (qi, &yq) in query_targets.iter().enumerate() {
         for (i, &yt) in train_targets.iter().enumerate() {
-            phi[i] += eval_utility(kernel, yt, yq) / (nqf * kf);
+            let utility = eval_utility(kernel, yt, yq);
+            phi[i] += match query_weights {
+                Some(w) => w[qi] * utility / kf,
+                None => utility / (nqf * kf),
+            };
         }
     }
     phi
@@ -530,6 +610,54 @@ pub fn knn_shapley(
     )
 }
 
+/// One query's exact KNN-Shapley contribution, accumulated into `out`.
+///
+/// `q_dists` holds the query's distances to all N rows. `keys`, `scratch`
+/// and `s` are caller-owned buffers of length N, reused across queries.
+/// Adds `scale * phi_q` into `out`, so `scale` is the query weight (1.0 for
+/// the uniform average).
+#[allow(clippy::too_many_arguments)]
+fn exact_query_contribution(
+    q_dists: &[f64],
+    q_y: f64,
+    train_targets: &[f64],
+    kernel: UtilityKernel,
+    ratios: &[f64],
+    keys: &mut [u64],
+    scratch: &mut [u64],
+    s: &mut [f64],
+    out: &mut [f64],
+    scale: f64,
+) {
+    let n = q_dists.len();
+    for (i, key) in keys.iter_mut().enumerate().take(n) {
+        *key = pack_dist_index_key(q_dists[i], i);
+    }
+    // Keys were packed in ascending index order, so this is identical to a
+    // full u64 sort (see `radix_sort_packed_keys`).
+    radix_sort_packed_keys(keys, scratch);
+
+    let last_idx = unpack_index(keys[n - 1]);
+    s[n - 1] = eval_utility(kernel, train_targets[last_idx], q_y) / (n as f64);
+    for pos in (0..n - 1).rev() {
+        let curr = unpack_index(keys[pos]);
+        let nxt = unpack_index(keys[pos + 1]);
+        let diff = eval_utility(kernel, train_targets[curr], q_y)
+            - eval_utility(kernel, train_targets[nxt], q_y);
+        s[pos] = s[pos + 1] + diff * ratios[pos];
+    }
+    for (&key, &sv) in keys.iter().zip(s.iter()) {
+        out[unpack_index(key)] += scale * sv;
+    }
+}
+
+/// Fixed query-block size for the deterministic exact reduction.
+///
+/// Queries are grouped into blocks of this many consecutive global indices.
+/// The block layout depends only on the query index, so the summation order is
+/// the same for any thread count or schedule.
+pub const QUERY_BLOCK: usize = 32;
+
 /// Compute exact KNN-Shapley values with a configurable utility kernel and
 /// optional Sybil-cluster discounting.
 ///
@@ -548,7 +676,7 @@ pub fn knn_shapley(
 ///   values (see `scripts/bench_frontier_accuracy.py`). Only `None` (or a value
 ///   `>= N`) yields bit-exact KNN-Shapley.
 #[allow(clippy::too_many_arguments, clippy::neg_cmp_op_on_partial_ord)]
-pub fn knn_shapley_with_utility(
+pub fn knn_shapley_weighted(
     train: &[f64],
     train_targets: &[f64],
     n: usize,
@@ -565,6 +693,7 @@ pub fn knn_shapley_with_utility(
     sybil_epsilon: Option<f64>,
     frontier_l: Option<usize>,
     score_clamp: Option<f64>,
+    query_weights: Option<&[f64]>,
 ) -> Result<KNNShapleyResult> {
     if let Some(eps) = sybil_epsilon
         && (!eps.is_finite() || eps < 0.0)
@@ -611,6 +740,27 @@ pub fn knn_shapley_with_utility(
         )));
     }
 
+    if queries.len() != m * query_dim {
+        return Err(DshapCoreError::Knn(format!(
+            "queries has {} elements but expected {}",
+            queries.len(),
+            m * query_dim
+        )));
+    }
+    if let Some(w) = query_weights {
+        validate_query_weights(w, m)?;
+        if max_queries.is_some_and(|q| q < m) {
+            return Err(DshapCoreError::Knn(
+                "query_weights cannot be combined with max_queries subsampling".to_string(),
+            ));
+        }
+        if frontier_l.is_some_and(|l| l < n) {
+            return Err(DshapCoreError::Knn(
+                "query_weights is not supported by the experimental frontier_l mode".to_string(),
+            ));
+        }
+    }
+
     let (q_features, q_targets, m) = if let Some(max_q) = max_queries {
         if max_q < 1 {
             return Err(DshapCoreError::Knn(format!(
@@ -643,7 +793,7 @@ pub fn knn_shapley_with_utility(
 
     if n < k {
         // Additive branch.
-        let phi = additive_shapley(train_targets, &q_targets, k, kernel);
+        let phi = additive_shapley(train_targets, &q_targets, k, kernel, query_weights);
         apply_score_clamp(&phi, score_clamp)?;
         let nu_full: f64 = phi.iter().sum();
         return Ok(KNNShapleyResult {
@@ -659,7 +809,14 @@ pub fn knn_shapley_with_utility(
         });
     }
 
-    let batch = query_batch_size.unwrap_or(m).min(m);
+    // Round large batches to whole query blocks so a block never straddles two
+    // batches. Small batches (< QUERY_BLOCK) keep their size.
+    let requested_batch = query_batch_size.unwrap_or(m).min(m);
+    let batch = if requested_batch >= QUERY_BLOCK {
+        requested_batch - requested_batch % QUERY_BLOCK
+    } else {
+        requested_batch
+    };
     let ratios = knn_ratio_vector(n, k)?;
 
     // Precompute squared norms as raw Vecs (zero-copy, no ndarray overhead).
@@ -691,6 +848,7 @@ pub fn knn_shapley_with_utility(
 
     // Per-thread reusable buffers for the packed-key Abel kernel.
     let mut keys_buf = vec![0u64; n];
+    let mut scratch_buf = vec![0u64; n];
     let mut s_buf = vec![0.0f64; n];
 
     for start in (0..m).step_by(batch) {
@@ -859,82 +1017,62 @@ pub fn knn_shapley_with_utility(
                     }
                 }
             } else {
-                // ---- 2b. Exact bit-packed register sort mode (full exact, L = N) ----
-                // For each query, pack (dist_f32_bits, index) into u64 keys,
-                // sort with zero indirect memory lookups, then register-fused
-                // backward recurrence.
-                let batch_phi: Vec<f64> = dists
-                    .par_chunks(n)
-                    .enumerate()
-                    .map_init(
-                        || (vec![0.0f64; n], vec![0u64; n], vec![0.0f64; n]),
-                        |state, (q_local, q_dists)| {
-                            let (local_phi, keys, s) = state;
-                            // `map_init` state is per-thread and reused across
-                            // queries, so the accumulator must be cleared here or
-                            // each query's phi would include every query this
-                            // thread already processed.
-                            local_phi.fill(0.0);
-                            let q_global = start + q_local;
-                            let q_y = q_targets[q_global];
-
-                            // Pack keys: (f32_dist_bits << 32) | index
-                            for i in 0..n {
-                                keys[i] = pack_dist_index_key(q_dists[i], i);
-                            }
-
-                            // Branchless u64 sort: single-instruction comparison,
-                            // zero indirect q_dists[a] lookups.
-                            keys.sort_unstable();
-
-                            // Register-fused backward recurrence (single scalar
-                            // accumulator s_acc scattered directly into local_phi).
-                            let last_idx = unpack_index(keys[n - 1]);
-                            s[n - 1] =
-                                eval_utility(kernel, train_targets[last_idx], q_y) / (n as f64);
-
-                            for pos in (0..n - 1).rev() {
-                                let curr = unpack_index(keys[pos]);
-                                let nxt = unpack_index(keys[pos + 1]);
-                                let diff = eval_utility(kernel, train_targets[curr], q_y)
-                                    - eval_utility(kernel, train_targets[nxt], q_y);
-                                s[pos] = s[pos + 1] + diff * ratios[pos];
-                            }
-
-                            // Scatter φ back to original row indices.
-                            for pos in 0..n {
-                                local_phi[unpack_index(keys[pos])] += s[pos];
-                            }
-
-                            local_phi.clone()
-                        },
-                    )
-                    .reduce(
-                        || vec![0.0f64; n],
-                        |mut acc, part| {
-                            for (a, b) in acc.iter_mut().zip(part.iter()) {
-                                *a += *b;
-                            }
-                            acc
-                        },
-                    );
-
-                for (i, v) in batch_phi.iter().enumerate() {
-                    phi_sum[i] += v;
+                // ---- 2b. Exact register sort mode (full exact, L = N) ----
+                // Deterministic block reduction. Blocks are fixed runs of
+                // QUERY_BLOCK global query indices. Each block is summed
+                // sequentially in query order, blocks run in parallel, and the
+                // block sums are folded into phi_sum in block-index order.
+                // Rayon's `reduce` combined partial sums in a
+                // schedule-dependent order, which made results differ at the
+                // last bit between runs. Here the summation tree depends only on
+                // the query indices, not on thread count or scheduling.
+                let first_block = start / QUERY_BLOCK;
+                let last_block = (stop - 1) / QUERY_BLOCK;
+                let block_sums: Vec<Vec<f64>> = (first_block..=last_block)
+                    .into_par_iter()
+                    .map(|block| {
+                        let lo = (block * QUERY_BLOCK).max(start);
+                        let hi = ((block + 1) * QUERY_BLOCK).min(stop);
+                        let mut acc = vec![0.0f64; n];
+                        let mut keys = vec![0u64; n];
+                        let mut scratch = vec![0u64; n];
+                        let mut s = vec![0.0f64; n];
+                        for q_global in lo..hi {
+                            let qi = q_global - start;
+                            exact_query_contribution(
+                                &dists[qi * n..(qi + 1) * n],
+                                q_targets[q_global],
+                                train_targets,
+                                kernel,
+                                &ratios,
+                                &mut keys,
+                                &mut scratch,
+                                &mut s,
+                                &mut acc,
+                                query_weights.map_or(1.0, |w| w[q_global]),
+                            );
+                        }
+                        acc
+                    })
+                    .collect();
+                for block_sum in &block_sums {
+                    for (total, v) in phi_sum.iter_mut().zip(block_sum.iter()) {
+                        *total += *v;
+                    }
                 }
 
                 // Full coalition value: mean of top-K utilities.
-                // Use packed-key select_nth_unstable for O(N) top-K selection.
                 let kk = k.min(n);
                 for qi in 0..b_len {
                     let yq = q_targets[start + qi];
-                    if kk >= n {
-                        // All rows are in top-K: sum all utilities directly.
+                    let scale = query_weights.map_or(1.0, |w| w[start + qi]);
+                    let value = if kk >= n {
+                        // All rows in top-K: sum all utilities directly.
                         let mut cnt: f64 = 0.0;
                         for &target in train_targets.iter().take(n) {
                             cnt += eval_utility(kernel, target, yq);
                         }
-                        full_total += cnt / kk as f64;
+                        cnt / kk as f64
                     } else {
                         let mut top_keys: Vec<u64> = (0..n)
                             .map(|i| pack_dist_index_key(dists[qi * n + i], i))
@@ -945,8 +1083,9 @@ pub fn knn_shapley_with_utility(
                             let idx = unpack_index(key);
                             cnt += eval_utility(kernel, train_targets[idx], yq);
                         }
-                        full_total += cnt / kk as f64;
-                    }
+                        cnt / kk as f64
+                    };
+                    full_total += scale * value;
                 }
             }
         } else if sybil_epsilon.is_some() {
@@ -957,6 +1096,7 @@ pub fn knn_shapley_with_utility(
             // ---- 2b. Sybil mode: first-seen dedup + Abel quickselect ----
             for qi in 0..b_len {
                 let yq = q_targets[start + qi];
+                let scale = query_weights.map_or(1.0, |w| w[start + qi]);
                 let q_dists = &dists[qi * n..(qi + 1) * n];
 
                 // Build filtered unique rows in distance order.
@@ -990,26 +1130,30 @@ pub fn knn_shapley_with_utility(
                     k,
                     None, // full exact mode for unique rows
                     &mut keys_buf,
+                    &mut scratch_buf,
                     &mut s_buf,
                     &mut unique_phi,
                 );
 
                 // Scatter unique-row phi to original indices.
                 for (pos, &row_idx) in unique_order.iter().enumerate() {
-                    phi_sum[row_idx] += unique_phi[pos];
+                    phi_sum[row_idx] += scale * unique_phi[pos];
                 }
 
                 // Full coalition value over unique rows.
                 let kk = k.min(unique_order.len());
                 let cnt: f64 = unique_utils.iter().take(kk).sum();
-                full_total += cnt / kk as f64;
+                full_total += scale * (cnt / kk as f64);
             }
         }
     }
 
-    let phi: Vec<f64> = phi_sum.iter().map(|v| v / m as f64).collect();
+    // Uniform averaging divides by M. With weights the weights already sum to 1,
+    // so no division is needed (dividing by 1.0 is exact).
+    let norm = if query_weights.is_some() { 1.0 } else { m as f64 };
+    let phi: Vec<f64> = phi_sum.iter().map(|v| v / norm).collect();
     apply_score_clamp(&phi, score_clamp)?;
-    let nu_full = full_total / m as f64;
+    let nu_full = full_total / norm;
 
     Ok(KNNShapleyResult {
         phi,
@@ -1022,6 +1166,49 @@ pub fn knn_shapley_with_utility(
         nu_full,
         kernel: kernel.name().to_string(),
     })
+}
+
+/// Exact KNN-Shapley with a configurable utility kernel and uniform query
+/// averaging, `phi = (1/M) sum_q phi_q`. See [`knn_shapley_weighted`] for the
+/// argument meanings and for per-query weights.
+#[allow(clippy::too_many_arguments)]
+pub fn knn_shapley_with_utility(
+    train: &[f64],
+    train_targets: &[f64],
+    n: usize,
+    dim: usize,
+    queries: &[f64],
+    query_targets: &[f64],
+    m: usize,
+    query_dim: usize,
+    k: usize,
+    query_batch_size: Option<usize>,
+    max_queries: Option<usize>,
+    seed: u64,
+    kernel: UtilityKernel,
+    sybil_epsilon: Option<f64>,
+    frontier_l: Option<usize>,
+    score_clamp: Option<f64>,
+) -> Result<KNNShapleyResult> {
+    knn_shapley_weighted(
+        train,
+        train_targets,
+        n,
+        dim,
+        queries,
+        query_targets,
+        m,
+        query_dim,
+        k,
+        query_batch_size,
+        max_queries,
+        seed,
+        kernel,
+        sybil_epsilon,
+        frontier_l,
+        score_clamp,
+        None,
+    )
 }
 
 /// Simple PRNG for deterministic subsampling (PCG64-lite, xorshift-based).
@@ -1049,6 +1236,29 @@ impl SmallRng {
 
 fn small_rng(seed: u64) -> SmallRng {
     SmallRng::new(seed)
+}
+
+/// Validate a query-weight vector: one finite, non-negative weight per query,
+/// summing to 1 within `1e-9`.
+pub fn validate_query_weights(weights: &[f64], m: usize) -> Result<()> {
+    if weights.len() != m {
+        return Err(DshapCoreError::Knn(format!(
+            "query_weights has {} entries but there are {m} queries",
+            weights.len()
+        )));
+    }
+    if let Some(bad) = weights.iter().find(|w| !w.is_finite() || **w < 0.0) {
+        return Err(DshapCoreError::Knn(format!(
+            "query_weights must be finite and >= 0, got {bad}"
+        )));
+    }
+    let total: f64 = weights.iter().sum();
+    if (total - 1.0).abs() > 1e-9 {
+        return Err(DshapCoreError::Knn(format!(
+            "query_weights must sum to 1, got {total}"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1500,6 +1710,75 @@ mod tests {
     }
 
     #[test]
+    fn radix_sort_matches_sort_unstable() {
+        // The radix path must reproduce `sort_unstable` exactly: heavy distance
+        // ties, all-equal distances (every pass skipped), wide spreads, and
+        // lengths on both sides of RADIX_MIN_LEN. The scratch buffer is dirtied
+        // first to prove its prior contents never leak into the result.
+        let mut rng = small_rng(0xD15_7A7CE);
+        for &n in &[0usize, 1, 2, 255, 256, 257, 1000, 5000] {
+            for &levels in &[1u64, 4, 64, 1 << 20, u64::MAX] {
+                let source: Vec<u64> = (0..n)
+                    .map(|i| {
+                        let d = (rng.next() % levels) as f64 * 0.37;
+                        pack_dist_index_key(d, i)
+                    })
+                    .collect();
+                let mut expected = source.clone();
+                expected.sort_unstable();
+
+                let mut actual = source.clone();
+                let mut scratch = vec![0xDEAD_BEEF_DEAD_BEEFu64; n + 3];
+                radix_sort_packed_keys(&mut actual, &mut scratch);
+                assert_eq!(actual, expected, "n={n} levels={levels}");
+            }
+        }
+    }
+
+    #[test]
+    fn abel_kernel_efficiency_holds_on_radix_path() {
+        // n_u >= RADIX_MIN_LEN routes the exact kernel through the radix sort.
+        // Efficiency must still hold: sum(phi) equals the top-K mean utility.
+        let n = 600;
+        let k = 5;
+        let mut rng = small_rng(42);
+        let dists: Vec<f64> = (0..n).map(|_| (rng.next() % 10_000) as f64).collect();
+        let utils: Vec<f64> = (0..n).map(|_| (rng.next() % 2) as f64).collect();
+        let ratios = knn_ratio_vector(n, k).unwrap();
+
+        let mut keys = vec![0u64; n];
+        let mut scratch = vec![0u64; n];
+        let mut s = vec![0.0f64; n];
+        let mut phi = vec![0.0f64; n];
+        knn_shapley_abel_fast(
+            &dists,
+            &utils,
+            utils.iter().sum(),
+            &ratios,
+            k,
+            None,
+            &mut keys,
+            &mut scratch,
+            &mut s,
+            &mut phi,
+        );
+
+        let mut ranked: Vec<u64> = dists
+            .iter()
+            .enumerate()
+            .map(|(i, &d)| pack_dist_index_key(d, i))
+            .collect();
+        ranked.sort_unstable();
+        let nu: f64 = ranked[..k]
+            .iter()
+            .map(|&key| utils[unpack_index(key)])
+            .sum::<f64>()
+            / k as f64;
+        let total: f64 = phi.iter().sum();
+        assert!((total - nu).abs() < 1e-9, "sum={total} nu={nu}");
+    }
+
+    #[test]
     fn abel_kernel_ignores_reused_buffer_tail() {
         // The Sybil path hands `knn_shapley_abel_fast` buffers sized for the
         // full row count while the game is only `n_u` rows, and it reuses them
@@ -1512,6 +1791,7 @@ mod tests {
         let ratios = knn_ratio_vector(4, 2).unwrap();
 
         let mut snug_keys = vec![0u64; 3];
+        let mut snug_scratch = vec![0u64; 3];
         let mut snug_s = vec![0.0f64; 3];
         let mut snug_phi = vec![0.0f64; 3];
         knn_shapley_abel_fast(
@@ -1522,16 +1802,27 @@ mod tests {
             2,
             None,
             &mut snug_keys,
+            &mut snug_scratch,
             &mut snug_s,
             &mut snug_phi,
         );
 
         // Same game through oversized buffers dirtied by an earlier query.
         let mut keys = vec![0x41C8_0000_0000_0003u64; 64];
+        let mut scratch = vec![0x41C8_0000_0000_0003u64; 64];
         let mut s = vec![7.0f64; 64];
         let mut phi = vec![0.0f64; 3];
         knn_shapley_abel_fast(
-            &dists, &utils, 2.0, &ratios, 2, None, &mut keys, &mut s, &mut phi,
+            &dists,
+            &utils,
+            2.0,
+            &ratios,
+            2,
+            None,
+            &mut keys,
+            &mut scratch,
+            &mut s,
+            &mut phi,
         );
 
         assert_eq!(phi, snug_phi);
@@ -1657,5 +1948,125 @@ mod tests {
         let phi = vec![1.0, f64::NAN, 2.0];
         let err = apply_score_clamp(&phi, None).expect_err("NaN must be rejected");
         assert!(format!("{err}").contains("non-finite"));
+    }
+}
+
+
+#[cfg(test)]
+mod query_weight_tests {
+    use super::*;
+
+    fn fixture() -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
+        // 12 rows, 2 features, 4 queries, 3 classes.
+        let train: Vec<f64> = (0..12)
+            .flat_map(|i| {
+                let t = i as f64;
+                [(t * 0.37).sin() * 3.0, (t * 0.91).cos() * 2.0]
+            })
+            .collect();
+        let train_y: Vec<f64> = (0..12).map(|i| (i % 3) as f64).collect();
+        let queries = vec![0.1, 0.2, -1.0, 0.5, 2.0, -0.3, 0.7, 1.4];
+        let query_y = vec![0.0, 1.0, 2.0, 0.0];
+        (train, train_y, queries, query_y)
+    }
+
+    #[test]
+    fn uniform_weights_match_unweighted() {
+        let (train, train_y, queries, query_y) = fixture();
+        let base = knn_shapley_with_utility(
+            &train, &train_y, 12, 2, &queries, &query_y, 4, 2, 3, None, None, 0,
+            UtilityKernel::DiscreteMatch, None, None, None,
+        )
+        .unwrap();
+        let w = vec![0.25f64; 4];
+        let weighted = knn_shapley_weighted(
+            &train, &train_y, 12, 2, &queries, &query_y, 4, 2, 3, None, None, 0,
+            UtilityKernel::DiscreteMatch, None, None, None, Some(&w[..]),
+        )
+        .unwrap();
+        for (a, b) in base.phi.iter().zip(weighted.phi.iter()) {
+            assert!((a - b).abs() < 1e-12);
+        }
+        assert!((base.nu_full - weighted.nu_full).abs() < 1e-12);
+    }
+
+    #[test]
+    fn weighted_efficiency_holds() {
+        let (train, train_y, queries, query_y) = fixture();
+        let w = vec![0.1f64, 0.6, 0.0, 0.3];
+        let r = knn_shapley_weighted(
+            &train, &train_y, 12, 2, &queries, &query_y, 4, 2, 3, None, None, 0,
+            UtilityKernel::DiscreteMatch, None, None, None, Some(&w[..]),
+        )
+        .unwrap();
+        let sum: f64 = r.phi.iter().sum();
+        assert!((sum - r.nu_full).abs() < 1e-12);
+    }
+
+    #[test]
+    fn rejects_bad_weights() {
+        let (train, train_y, queries, query_y) = fixture();
+        let call = |w: &[f64]| {
+            knn_shapley_weighted(
+                &train, &train_y, 12, 2, &queries, &query_y, 4, 2, 3, None, None, 0,
+                UtilityKernel::DiscreteMatch, None, None, None, Some(w),
+            )
+        };
+        assert!(call(&[0.5f64, 0.5, 0.5, 0.5][..]).is_err()); // sums to 2
+        assert!(call(&[1.5f64, -0.5, 0.0, 0.0][..]).is_err()); // negative
+        assert!(call(&[0.5f64, 0.5, 0.0][..]).is_err()); // wrong length
+        assert!(call(&[f64::NAN, 0.0, 0.0, 1.0][..]).is_err());
+    }
+
+    #[test]
+    fn exact_path_is_bit_identical_across_thread_counts_and_runs() {
+        let n = 300usize;
+        let dim = 3usize;
+        let m = 100usize;
+        let train: Vec<f64> = (0..n * dim).map(|i| ((i as f64) * 0.618).sin() * 2.0).collect();
+        let train_y: Vec<f64> = (0..n).map(|i| (i % 4) as f64).collect();
+        let queries: Vec<f64> = (0..m * dim).map(|i| ((i as f64) * 0.371).cos() * 2.0).collect();
+        let query_y: Vec<f64> = (0..m).map(|j| (j % 4) as f64).collect();
+        let raw: Vec<f64> = (0..m).map(|j| 1.0 + (j % 7) as f64).collect();
+        let total: f64 = raw.iter().sum();
+        let weights: Vec<f64> = raw.iter().map(|v| v / total).collect();
+
+        let run = |threads: usize, w: Option<&[f64]>| -> Vec<u64> {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .expect("build pool");
+            let result = pool
+                .install(|| {
+                    knn_shapley_weighted(
+                        &train,
+                        &train_y,
+                        n,
+                        dim,
+                        &queries,
+                        &query_y,
+                        m,
+                        dim,
+                        5,
+                        Some(40),
+                        None,
+                        0,
+                        UtilityKernel::DiscreteMatch,
+                        None,
+                        None,
+                        None,
+                        w,
+                    )
+                })
+                .expect("kernel");
+            result.phi.iter().map(|v| v.to_bits()).collect()
+        };
+
+        let uniform = run(1, None);
+        assert_eq!(uniform, run(4, None));
+        assert_eq!(uniform, run(4, None));
+        let weighted = run(1, Some(&weights[..]));
+        assert_eq!(weighted, run(3, Some(&weights[..])));
+        assert_eq!(weighted, run(4, Some(&weights[..])));
     }
 }

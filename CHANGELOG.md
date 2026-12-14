@@ -12,7 +12,43 @@ ABIs**.
 
 ## [Unreleased]
 
-Nothing yet.
+### Added
+
+- `knn_shapley(..., query_weights=...)` (Python), `knn_shapley_weighted` (Rust),
+  and a `query_weights` argument on the PyO3 `knn_shapley_py`. Per-query weights
+  $w_q \ge 0$ with $\sum_q w_q = 1$ give $\sum_i \phi_i = \sum_q w_q \nu_q(D_{\text{unique}})$.
+  `None` keeps the uniform path unchanged. Weighted Rust calls run one query at a
+  time, so they are slower than the batched uniform path. The Rust path was not
+  compiled in the authoring sandbox; CI is the first compile.
+- `dshap.knn.compute_inverse_density_weights(x_val, k)`: query weights
+  proportional to each query's mean distance to its `k` nearest other queries.
+  On the 95/5 real-data check it raised rare-manifold payout only 1.25× (target
+  was 4–8×). See `docs/BENCHMARKS.md`.
+- `dshap.knn.compute_training_scarcity_weights(x_val, x_train, k=10, power=2.0)`:
+  query weights proportional to (mean distance to the `k` nearest training rows)
+  raised to `power`. On the same check it raised rare-manifold payout 1.71×
+  (1.27–2.05 across seeds). Target was 4–8×, so not met.
+
+### Changed
+
+- Exact KNN-Shapley reduction is now deterministic. Rayon's `reduce` over queries
+  is replaced by fixed blocks of 32 query indices, summed in index order. Output
+  is bit-identical across repeated runs and across thread counts. Measured in CI:
+  head run-to-run checksums match at N = 10k, 25k and 52,940. The experimental
+  `frontier_l` mode is still non-deterministic. Batches of 32 or more are rounded
+  down to a multiple of 32, so the reported `query_batch_size` can be smaller than
+  requested. See `docs/BENCHMARKS.md`.
+- Rust KNN-Shapley kernel: the per-query packed-key sort is now a stable LSD
+  radix sort on the f32 distance bits (`radix_sort_packed_keys`), instead of
+  `sort_unstable` on the full u64 key. The resulting permutation is identical,
+  because keys are packed in ascending index order and stability reproduces the
+  tie-break. Games under 256 rows keep `sort_unstable`.
+  `knn_shapley_abel_fast` takes one extra caller-owned scratch buffer.
+  Measured on real data (ggplot2 diamonds, GitHub-hosted runner): exact-path
+  median speedup 1.19–1.29× at N = 10k–53k, with payouts within 2.2e-19 of the
+  previous build. Payouts are **not** bit-reproducible run to run: the batch
+  reduction order varies with rayon scheduling, which predates this change. See
+  `docs/BENCHMARKS.md`.
 
 ## [0.3.0] — 2026-12-12
 

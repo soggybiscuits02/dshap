@@ -342,7 +342,7 @@ fn build_py_result(result: knn::KNNShapleyResult) -> PyKNNShapleyResult {
 /// per-element Python objects) and releases the GIL for the heavy Rust phase.
 /// Both 1-D flat and 2-D `(N, D)` inputs are accepted; C-contiguity is required.
 #[pyfunction]
-#[pyo3(signature = (train, train_labels, n, dim, queries, query_labels, m, query_dim, k, query_batch_size=None, max_queries=None, seed=0, sybil_epsilon=None, frontier_l=None, score_clamp=None))]
+#[pyo3(signature = (train, train_labels, n, dim, queries, query_labels, m, query_dim, k, query_batch_size=None, max_queries=None, seed=0, sybil_epsilon=None, frontier_l=None, score_clamp=None, query_weights=None))]
 fn knn_shapley_py<'py>(
     py: Python<'py>,
     train: &Bound<'py, PyAny>,
@@ -360,6 +360,7 @@ fn knn_shapley_py<'py>(
     sybil_epsilon: Option<f64>,
     frontier_l: Option<usize>,
     score_clamp: Option<f64>,
+    query_weights: Option<Vec<f64>>,
 ) -> PyResult<PyKNNShapleyResult> {
     // Zero-copy: borrow &[f64] straight out of the NumPy buffers. These slices
     // are Send + Sync, so they can safely cross `allow_threads`.
@@ -414,8 +415,9 @@ fn knn_shapley_py<'py>(
         )));
     }
 
+    let weights_ref = query_weights.as_deref();
     let result = py.allow_threads(|| {
-        knn::knn_shapley_with_utility(
+        knn::knn_shapley_weighted(
             train_slice,
             &train_labels_vec,
             n,
@@ -432,6 +434,7 @@ fn knn_shapley_py<'py>(
             sybil_epsilon,
             frontier_l,
             score_clamp,
+            weights_ref,
         )
     })
     .map_err(core_err_to_py)?;

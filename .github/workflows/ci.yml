@@ -6,6 +6,9 @@ on:
     tags: ["v*"]
   pull_request:
     branches: [main]
+  # Manual only: runs the real-data KNN benchmark job below. Other jobs also
+  # run on a manual dispatch, since they are not gated on the event.
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -140,3 +143,36 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: dist/*
+
+  real-data-benchmark:
+    name: Real-data KNN benchmark (manual)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: head
+      - uses: actions/checkout@v4
+        with:
+          # Baseline is the pre-radix kernel. While this branch is unmerged,
+          # `main` is that baseline.
+          ref: main
+          path: base
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Run head and baseline on the diamonds dataset
+        run: bash head/scripts/bench/run_real_data_bench.sh "$GITHUB_WORKSPACE/head" "$GITHUB_WORKSPACE/base" "$RUNNER_TEMP/bench"
+      - name: Publish summary
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/bench/summary.md" ]; then
+            cat "$RUNNER_TEMP/bench/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: real-data-benchmark
+          path: ${{ runner.temp }}/bench
