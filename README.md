@@ -8,9 +8,17 @@
 worth to a model — and emits a canonical, Merkle-committed payout manifest that a
 contributor can prove against and an escrow contract can pay out from.
 
-The estimator is not the interesting part; the guarantee is. Every number that
-leaves this package is reproducible from committed bytes: same inputs, same
-manifest, same Merkle root, verifiable offline with no trust in the producer.
+The estimator is not the interesting part; the guarantee is. Verification has
+two levels, and only the second one checks the values:
+
+- **Internal consistency** (`verify_manifest`, `dshap manifest verify`): the
+  self-hash, Merkle root, basis-point apportionment and payee totals agree with
+  each other. A manifest with a forged `phi` passes this check if its hashes are
+  recomputed to match. It does not show the values are correct.
+- **Independent re-execution** (`verify_knn_files`, `verify_manifest_from_data`):
+  re-hashes the raw inputs, re-runs KNN-Shapley from the recorded parameters, and
+  compares every `phi`, `payout_bps` and payee total. Same runner: bit-identical.
+  Across platforms: within `rtol=1e-6`, `atol=1e-7`. kNN manifests only.
 
 | Component | Language | Responsibility |
 | :--- | :--- | :--- |
@@ -91,11 +99,15 @@ dshap value knn   --data vectors.npy --labels labels.npy --k 10 --manifest out.j
 dshap value tmc   --data dataset.csv --label-column label --permutations 200
 dshap value exact --data small.csv   --label-column label        # exhaustive, n <= 16
 
-# Build, check and prove a payout manifest. Verification needs no trust in the
-# producer and no network access.
+# Build, check and prove a payout manifest. The check below is offline and needs
+# no network access, but it only confirms internal consistency (see above).
 dshap manifest build  --values values.json --out out.json
-dshap manifest verify --manifest out.json
+dshap manifest verify --manifest out.json    # internal consistency only
 dshap manifest proof  --manifest out.json --row row-000021
+
+# Independent re-execution (kNN manifests) is Python-only for now; there is no CLI flag yet:
+#   from dshap.verify import verify_knn_files
+#   verify_knn_files(manifest, "vectors.npy", "labels.npy")
 
 # Maintenance.
 dshap prune       --values values.json --data dataset.csv --out-data kept.csv
@@ -342,8 +354,9 @@ python scripts/gen_poseidon_solidity.py --check   # measured gas baselines, neve
   [`SECURITY.md`](SECURITY.md) for the threat model and reporting process.
 * **Trusted verifier.** `ZkVerifiableDataEscrow` trusts its `IUltraVerifier`; a
   verifier that always returns `true` reduces the contract to the parent escrow.
-  The Noir circuit lives at `zk/shapley_derivation/src/main.nr` with a Rust
-  witness generator in `crates/dshap-core/src/zk.rs`.
+  The derivation circuit at `zk/shapley_derivation/src/main.nr` does not compile
+  and no contract uses it (see [`docs/SECURITY.md`](docs/SECURITY.md) §10). The
+  anonymous-claim circuit is `zk/src`.
 * **Sybil resistance is geometric.** First-seen deduplication compares $L_2$
   distance in embedding space, so paraphrased duplicates, or embeddings from an
   untrusted client, can slip past the norm window. See

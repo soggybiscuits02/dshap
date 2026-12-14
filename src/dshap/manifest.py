@@ -16,6 +16,7 @@ import hashlib
 import json
 import math
 import os
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -279,11 +280,18 @@ def build_manifest(
     run: Mapping[str, object] | None = None,
     data: Mapping[str, object] | None = None,
     diagnostics: Mapping[str, object] | None = None,
+    contributors: Mapping[str, str] | None = None,
 ) -> dict[str, object]:
     """Build a canonical, self-hashed payout manifest.
 
     Rows are sorted by ``row_id`` before the Merkle root is computed, so caller
     ordering cannot change the commitment.
+
+    ``contributors`` maps each ``row_id`` to the payee address that owns it.
+    When given, the manifest carries a ``payees`` block: each contributor's rows
+    are summed *before* basis-point apportionment. Per-row rounding then cannot
+    zero out a contributor whose rows are individually small, and the number of
+    payees, not the number of rows, is what the 10,000-bps total must cover.
 
     Raises:
         ManifestError: On an unknown policy, duplicate row ids, malformed row
@@ -300,6 +308,9 @@ def build_manifest(
     root = merkle_root(ordered.row_sha256)
     weights = transform_values(ordered.phi, policy)
     bps = apportion_bps(weights, ordered.row_ids)
+    owners: list[str] | None = None
+    if contributors is not None:
+        owners = _owners_for(ordered.row_ids, contributors)
 
     metadata = ordered.metadata
     run_block = _mapping(run if run is not None else metadata.get("run"), "run")
@@ -316,15 +327,19 @@ def build_manifest(
     rows: list[dict[str, object]] = []
     for index in range(ordered.n):
         error = float(ordered.stderr[index])
-        rows.append(
-            {
-                "row_id": ordered.row_ids[index],
-                "row_sha256": ordered.row_sha256[index],
-                "phi": float(ordered.phi[index]),
-                "stderr": error if np.isfinite(error) else None,
-                "payout_bps": bps[index],
-            }
-        )
+        row: dict[str, object] = {
+            "row_id": ordered.row_ids[index],
+            "row_sha256": ordered.row_sha256[index],
+            "phi": float(ordered.phi[index]),
+            "stderr": error if np.isfinite(error) else None,
+            "payout_bps": bps[index],
+        }
+        if owners is not None:
+            row["contributor"] = owners[index]
+        rows.append(row)
+    payees: list[dict[str, object]] | None = None
+    if owners is not None:
+        payees = _payees(owners, weights)
 
     body: dict[str, object] = {
         "schema": SCHEMA,
@@ -340,8 +355,47 @@ def build_manifest(
             "payout_bps": int(sum(bps)),
         },
     }
+    if payees is not None:
+        body["payees"] = payees
+        cast(dict[str, object], body["totals"])["payee_bps"] = sum(
+            int(cast(int, entry["payout_bps"])) for entry in payees
+        )
     body["self_sha256"] = _sha256_hex(canonical_bytes(body))
     return body
+
+
+_ADDRESS = re.compile(r"^0x[0-9a-fA-F]{40}$")
+
+
+def _owners_for(row_ids: Sequence[str], contributors: Mapping[str, str]) -> list[str]:
+    owners: list[str] = []
+    for row_id in row_ids:
+        if row_id not in contributors:
+            raise ManifestError(f"row {row_id} has no contributor address")
+        address = contributors[row_id]
+        if not isinstance(address, str) or not _ADDRESS.match(address):
+            raise ManifestError(f"row {row_id}: contributor {address!r} is not a 20-byte address")
+        owners.append(address.lower())
+    return owners
+
+
+def _payees(owners: Sequence[str], weights: npt.ArrayLike) -> list[dict[str, object]]:
+    """Sum each contributor's payout weight, then apportion 10,000 bps across payees.
+
+    Both the builder and the verifier call this with rows in ``row_id`` order, so
+    the floating-point summation order is identical on both sides.
+    """
+    totals: dict[str, float] = {}
+    counts: dict[str, int] = {}
+    for owner, weight in zip(owners, np.asarray(weights, dtype=np.float64).tolist(), strict=True):
+        totals[owner] = totals.get(owner, 0.0) + weight
+        counts[owner] = counts.get(owner, 0) + 1
+    addresses = sorted(totals)
+    bps = apportion_bps([totals[address] for address in addresses], addresses)
+    return [
+        {"contributor": address, "payout_bps": share, "rows": counts[address]}
+        for address, share in zip(addresses, bps, strict=True)
+    ]
 
 
 def verify_manifest(manifest: Mapping[str, object]) -> ManifestVerification:
@@ -403,6 +457,9 @@ def verify_manifest(manifest: Mapping[str, object]) -> ManifestVerification:
     if expected_bps != recorded_bps:
         raise ManifestError("payout_bps do not match the recorded policy and values")
 
+    if "payees" in body:
+        _verify_payees(body, rows, phi)
+
     totals = _mapping(body.get("totals"), "totals")
     if not math.isclose(
         _as_float(totals.get("phi_sum"), "totals.phi_sum"),
@@ -423,6 +480,40 @@ def verify_manifest(manifest: Mapping[str, object]) -> ManifestVerification:
         raise ManifestError("totals.payout_bps is not 10000")
 
     return ManifestVerification(merkle_root=root, n_rows=len(rows), self_sha256=recorded)
+
+
+def _verify_payees(
+    body: Mapping[str, object], rows: list[dict[str, object]], phi: list[float]
+) -> None:
+    raw_payees = body.get("payees")
+    if not isinstance(raw_payees, list):
+        raise ManifestError("payees must be a list")
+    owners: list[str] = []
+    for position, row in enumerate(rows):
+        owner = row.get("contributor")
+        if not isinstance(owner, str) or not _ADDRESS.match(owner) or owner != owner.lower():
+            raise ManifestError(
+                f"rows[{position}].contributor is missing or not a lowercase address"
+            )
+        owners.append(owner)
+    weights = transform_values(phi, cast(PayoutPolicy, body.get("policy")))
+    expected = _payees(owners, weights)
+    recorded = [
+        {
+            "contributor": _as_str(
+                _mapping(entry, "payees[]").get("contributor"), "payees.contributor"
+            ),
+            "payout_bps": _as_int(
+                _mapping(entry, "payees[]").get("payout_bps"), "payees.payout_bps"
+            ),
+            "rows": _as_int(_mapping(entry, "payees[]").get("rows"), "payees.rows"),
+        }
+        for entry in raw_payees
+    ]
+    if recorded != expected:
+        raise ManifestError("payees do not match the rows grouped by contributor")
+    if sum(cast(int, entry["payout_bps"]) for entry in recorded) != BPS_TOTAL:
+        raise ManifestError("payees do not sum to 10000 bps")
 
 
 def load_manifest(path: str | Path) -> dict[str, object]:
@@ -575,3 +666,213 @@ class ProofIndex:
         if self._cache is not None:
             self._cache[(low, high)] = value
         return value
+
+
+@dataclass(frozen=True)
+class DataVerification:
+    """Outcome of an independent re-execution. Only returned when every check passed.
+
+    ``max_abs_phi_error`` and ``max_rel_phi_error`` compare the re-computed
+    values with the manifest's recorded values. ``max_bps_delta`` is the largest
+    per-row difference between re-computed and recorded ``payout_bps``.
+    """
+
+    manifest: ManifestVerification
+    n_rows: int
+    row_hashes_checked: bool
+    max_abs_phi_error: float
+    max_rel_phi_error: float
+    max_bps_delta: int
+
+
+def verify_manifest_from_data(
+    manifest: Mapping[str, object],
+    x_train: npt.ArrayLike,
+    y_train: npt.ArrayLike,
+    x_val: npt.ArrayLike,
+    y_val: npt.ArrayLike,
+    *,
+    train_row_ids: Sequence[str] | None = None,
+    train_row_sha256: Sequence[str] | None = None,
+    row_bytes: Sequence[bytes] | None = None,
+    rtol: float = 1e-6,
+    atol: float = 1e-7,
+    bps_tolerance: int = 0,
+) -> DataVerification:
+    """Re-run a kNN-Shapley manifest from its inputs and compare every committed value.
+
+    This is the check that :func:`verify_manifest` cannot make. It re-computes
+    the valuation with the parameters recorded in ``manifest["run"]`` and fails
+    if any ``phi`` differs beyond ``atol + rtol * |recorded|``, or if the
+    re-derived ``payout_bps`` differ by more than ``bps_tolerance`` on any row.
+
+    Args:
+        manifest: Manifest mapping. Internal consistency is checked first.
+        x_train: Training embeddings, shape ``(N, D)``.
+        y_train: Training labels, shape ``(N,)``.
+        x_val: Validation embeddings, shape ``(M, D)``.
+        y_val: Validation labels, shape ``(M,)``.
+        train_row_ids: Row id of each training row. Defaults to ``row-000000``,
+            ``row-000001``, ... which matches unsplit data only. A split job keeps
+            original ids, so pass them explicitly.
+        train_row_sha256: Optional per-row content hashes. When given, the
+            Merkle root of these hashes must equal ``data.merkle_root``, and each
+            hash must equal the one recorded for its row.
+        row_bytes: Optional exact bytes the producer hashed for each training row
+            (for embeddings: the label, a NUL byte, then the little-endian float64
+            vector). Each row's SHA-256 is derived from these bytes, then checked
+            as in ``train_row_sha256``. Pass this to bind the dataset root to the
+            raw data rather than to hashes the caller was given. Mutually
+            exclusive with ``train_row_sha256``.
+        rtol: Relative tolerance for ``phi``. Bit-identical on the same runner
+            and library build; the defaults cover cross-platform float differences.
+        atol: Absolute tolerance for ``phi``, same scope as ``rtol``.
+        bps_tolerance: Allowed per-row difference in ``payout_bps``. Keep 0 on the
+            same runner. Rounding at a Hamilton boundary can flip one bps across
+            platforms; set 1 only when that is acceptable.
+
+    Raises:
+        ManifestError: On any failed check, with the first divergence named.
+    """
+    from dshap.knn import knn_shapley
+
+    internal = verify_manifest(manifest)
+    run = _mapping(manifest.get("run"), "run")
+    diagnostics = _mapping(manifest.get("diagnostics"), "diagnostics")
+    data_block = _mapping(manifest.get("data"), "data")
+    policy = _as_str(manifest.get("policy"), "policy")
+
+    estimator = run.get("estimator")
+    if estimator != "knn":
+        raise ManifestError(
+            f"independent re-execution supports knn manifests only; got estimator {estimator!r}"
+        )
+    if "k" not in run or "query_batch_size" not in diagnostics:
+        raise ManifestError(
+            "manifest predates re-execution metadata (run.k / diagnostics.query_batch_size); "
+            "re-run the job to produce a verifiable manifest"
+        )
+
+    raw_rows = [cast(dict[str, object], row) for row in cast(list[object], manifest["rows"])]
+    manifest_ids = [_as_str(row.get("row_id"), "rows.row_id") for row in raw_rows]
+    recorded_phi = np.array(
+        [_as_float(row.get("phi"), "rows.phi") for row in raw_rows], dtype=np.float64
+    )
+    recorded_bps = [_as_int(row.get("payout_bps"), "rows.payout_bps") for row in raw_rows]
+
+    train_count = len(np.asarray(y_train))
+    if len(np.asarray(x_train)) != train_count:
+        raise ManifestError("x_train and y_train have different lengths")
+    ids = (
+        [f"row-{index:06d}" for index in range(train_count)]
+        if train_row_ids is None
+        else [str(row_id) for row_id in train_row_ids]
+    )
+    if len(ids) != train_count or len(set(ids)) != train_count:
+        raise ManifestError("train_row_ids must be unique and match the training rows")
+    if sorted(ids) != manifest_ids:
+        raise ManifestError("training rows do not match the manifest's row ids")
+    position = {row_id: index for index, row_id in enumerate(ids)}
+
+    if row_bytes is not None and train_row_sha256 is not None:
+        raise ManifestError("pass row_bytes or train_row_sha256, not both")
+    if row_bytes is not None:
+        train_row_sha256 = [hashlib.sha256(bytes(chunk)).hexdigest() for chunk in row_bytes]
+    row_hashes_checked = train_row_sha256 is not None
+    if train_row_sha256 is not None:
+        hashes = [str(value) for value in train_row_sha256]
+        if len(hashes) != train_count:
+            raise ManifestError("train_row_sha256 must have one entry per training row")
+        by_id = {row_id: hashes[position[row_id]] for row_id in manifest_ids}
+        for row, row_id in zip(raw_rows, manifest_ids, strict=True):
+            if by_id[row_id] != row.get("row_sha256"):
+                raise ManifestError(f"row {row_id}: content hash differs from the manifest")
+        root = merkle_root([by_id[row_id] for row_id in manifest_ids])
+        if root != data_block.get("merkle_root"):
+            raise ManifestError(
+                f"dataset root mismatch: manifest {data_block.get('merkle_root')}, "
+                f"recomputed from data {root}"
+            )
+
+    from dshap.knn.exact import Backend as KNNBackend
+
+    query_batch = _as_int(diagnostics["query_batch_size"], "diagnostics.query_batch_size")
+    max_queries = run.get("max_queries")
+    result = knn_shapley(
+        np.asarray(x_train, dtype=np.float64),
+        np.asarray(y_train),
+        np.asarray(x_val, dtype=np.float64),
+        np.asarray(y_val),
+        k=_as_int(run["k"], "run.k"),
+        query_batch_size=query_batch,
+        max_queries=None if max_queries is None else _as_int(max_queries, "run.max_queries"),
+        seed=_as_int(run.get("seed"), "run.seed"),
+        precision=cast(
+            Literal["float32", "float64"], _as_str(run.get("precision"), "run.precision")
+        ),
+        backend=cast(KNNBackend, _as_str(run.get("backend"), "run.backend")),
+    )
+    fresh = np.asarray(result.phi, dtype=np.float64)
+    recomputed = np.array([fresh[position[row_id]] for row_id in manifest_ids], dtype=np.float64)
+
+    abs_error = np.abs(recomputed - recorded_phi)
+    allowed = atol + rtol * np.abs(recorded_phi)
+    bad = np.flatnonzero(abs_error > allowed)
+    if bad.size:
+        index = int(bad[0])
+        raise ManifestError(
+            f"phi mismatch at {manifest_ids[index]}: recorded {recorded_phi[index]!r}, "
+            f"re-computed {recomputed[index]!r} ({bad.size} rows outside rtol={rtol}, atol={atol})"
+        )
+    scale = np.maximum(np.abs(recorded_phi), np.finfo(np.float64).tiny)
+    max_rel = float(np.max(abs_error / scale)) if abs_error.size else 0.0
+
+    fresh_bps = apportion_bps(transform_values(recomputed, _policy(policy)), manifest_ids)
+    deltas = [abs(a - b) for a, b in zip(fresh_bps, recorded_bps, strict=True)]
+    max_bps_delta = max(deltas) if deltas else 0
+    if max_bps_delta > bps_tolerance:
+        index = deltas.index(max_bps_delta)
+        raise ManifestError(
+            f"payout_bps mismatch at {manifest_ids[index]}: recorded {recorded_bps[index]}, "
+            f"re-derived {fresh_bps[index]} (tolerance {bps_tolerance})"
+        )
+
+    if "payees" in manifest:
+        owners = [_as_str(row.get("contributor"), "rows.contributor") for row in raw_rows]
+        fresh_payees = _payees(owners, transform_values(recomputed, _policy(policy)))
+        recorded_payees = _mapping_list(manifest["payees"], "payees")
+        if [entry["contributor"] for entry in recorded_payees] != [
+            entry["contributor"] for entry in fresh_payees
+        ]:
+            raise ManifestError("payee set differs from the re-derived contributor set")
+        for recorded, rederived in zip(recorded_payees, fresh_payees, strict=True):
+            drift = abs(
+                _as_int(recorded.get("payout_bps"), "payees.payout_bps")
+                - int(cast(int, rederived["payout_bps"]))
+            )
+            if drift > bps_tolerance:
+                raise ManifestError(
+                    f"payee {recorded['contributor']}: payout_bps differs by {drift} "
+                    f"(tolerance {bps_tolerance})"
+                )
+
+    return DataVerification(
+        manifest=internal,
+        n_rows=len(manifest_ids),
+        row_hashes_checked=row_hashes_checked,
+        max_abs_phi_error=float(np.max(abs_error)) if abs_error.size else 0.0,
+        max_rel_phi_error=max_rel,
+        max_bps_delta=max_bps_delta,
+    )
+
+
+def _mapping_list(value: object, name: str) -> list[dict[str, object]]:
+    if not isinstance(value, list):
+        raise ManifestError(f"{name} must be a list")
+    return [_mapping(item, name) for item in value]
+
+
+def _policy(name: str) -> PayoutPolicy:
+    if name not in POLICIES:
+        raise ManifestError(f"unknown payout policy {name!r}; choose from {POLICIES}")
+    return name
