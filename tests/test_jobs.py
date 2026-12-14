@@ -350,3 +350,62 @@ def test_reasonable_parameters_still_validate(make_csv):
     spec = tmc_spec(data, n_permutations=10_000, workers=4)
     assert spec.n_permutations == 10_000
     assert spec.workers == 4
+
+
+def test_knn_admission_is_decided_before_any_values_are_loaded(
+    make_embeddings, tmp_path, monkeypatch
+):
+    """A kNN job over budget is refused from the .npy header, never read into RAM."""
+    import dshap.jobs as jobs
+
+    vectors, labels = make_embeddings(n=40)
+
+    def boom(*args, **kwargs):
+        raise AssertionError("values were loaded before admission")
+
+    monkeypatch.setattr(jobs, "read_embeddings", boom)
+    with pytest.raises(AdmissionError, match="budget"):
+        execute(knn_spec(vectors, labels), home=tmp_path / "state", max_memory_bytes=1)
+
+
+def test_tabular_admission_is_decided_before_the_csv_is_parsed(make_csv, tmp_path, monkeypatch):
+    import dshap.jobs as jobs
+
+    path = make_csv(n=12)
+
+    def boom(*args, **kwargs):
+        raise AssertionError("features were parsed before admission")
+
+    monkeypatch.setattr(jobs, "read_csv", boom)
+    with pytest.raises(AdmissionError, match="budget"):
+        execute(exact_spec(path), home=tmp_path / "state", max_memory_bytes=1)
+
+
+def test_input_changed_after_submission_is_refused(make_embeddings, tmp_path):
+    vectors, labels = make_embeddings(n=24)
+    spec = knn_spec(vectors, labels)
+    expected = spec.input_sha256()
+    data = np.load(vectors)
+    data[0, 0] += 1.0
+    np.save(vectors, data)
+    with pytest.raises(JobError, match="changed after the job was submitted"):
+        execute(spec, home=tmp_path / "state", expected_inputs=expected)
+
+
+def test_unchanged_inputs_pass_the_submission_check(make_embeddings, tmp_path):
+    vectors, labels = make_embeddings(n=24)
+    spec = knn_spec(vectors, labels)
+    result = execute(spec, home=tmp_path / "state", expected_inputs=spec.input_sha256())
+    assert result.table.n == 18
+
+
+def test_engine_version_is_part_of_job_and_cache_identity(make_embeddings, monkeypatch):
+    import dshap.jobs as jobs
+
+    vectors, labels = make_embeddings(n=24)
+    spec = knn_spec(vectors, labels)
+    before = (spec.config_hash(), spec.cache_namespace())
+    monkeypatch.setattr(jobs, "__version__", "99.0.0")
+    after = (spec.config_hash(), spec.cache_namespace())
+    assert before[0] != after[0]
+    assert before[1] != after[1]

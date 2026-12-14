@@ -234,9 +234,7 @@ def test_background_submission_returns_202_and_completes(make_csv, tmp_path):
     data = make_csv(name="inputs/data.csv", n=8, dim=3)
     client = make_client(tmp_path, data_root=data_root)
 
-    response = client.post(
-        "/v1/jobs?background=true", json=payload_for(data), headers=HEADERS
-    )
+    response = client.post("/v1/jobs?background=true", json=payload_for(data), headers=HEADERS)
     assert response.status_code == 202
     accepted = response.json()
     assert accepted["status"] in {"queued", "running"}
@@ -347,3 +345,107 @@ def test_proof_for_unknown_row_is_404(make_csv, tmp_path):
     job_id = client.post("/v1/jobs", json=payload_for(data), headers=HEADERS).json()["job_id"]
     response = client.get(f"/v1/jobs/{job_id}/proof/not-a-row", headers=HEADERS)
     assert response.status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# Bounded, restart-safe background queue
+# ---------------------------------------------------------------------------
+
+
+def _blocking_run_job(monkeypatch):
+    """Hold the worker inside its first job until the test releases it."""
+    import threading
+
+    import dshap.api as api
+
+    started = threading.Event()
+    release = threading.Event()
+    real = api.run_job
+
+    def gated(spec, **kwargs):
+        started.set()
+        release.wait(30)
+        return real(spec, **kwargs)
+
+    monkeypatch.setattr(api, "run_job", gated)
+    return started, release
+
+
+def test_full_queue_answers_503_and_records_the_refusal(make_csv, tmp_path, monkeypatch):
+    data_root = tmp_path / "inputs"
+    data_root.mkdir()
+    data = make_csv(name="inputs/data.csv")
+    started, release = _blocking_run_job(monkeypatch)
+    app = create_app(home=tmp_path / "state", data_root=data_root, token=TOKEN, max_queued=1)
+    client = TestClient(app)
+
+    first = client.post("/v1/jobs?background=true", json=payload_for(data, seed=1), headers=HEADERS)
+    assert first.status_code == 202
+    assert started.wait(10), "worker never picked up the first job"
+
+    second = client.post(
+        "/v1/jobs?background=true", json=payload_for(data, seed=2), headers=HEADERS
+    )
+    assert second.status_code == 202  # fills the single waiting slot
+
+    third_payload = payload_for(data, seed=3)
+    refused = client.post("/v1/jobs?background=true", json=third_payload, headers=HEADERS)
+    assert refused.status_code == 503
+    assert refused.headers["Retry-After"] == "30"
+
+    # The refused job is recorded as failed, not left in `queued` forever.
+    refused_id = client.get("/v1/jobs", headers=HEADERS).json()["jobs"][0]["job_id"]
+    states = {
+        job["job_id"]: job["status"]
+        for job in client.get("/v1/jobs", headers=HEADERS).json()["jobs"]
+    }
+    assert "failed" in states.values()
+    release.set()
+    assert _wait_for_status(client, first.json()["job_id"])["status"] == "completed"
+    assert _wait_for_status(client, second.json()["job_id"])["status"] == "completed"
+    del refused_id
+
+
+def test_duplicate_of_an_in_flight_job_is_not_enqueued_twice(make_csv, tmp_path, monkeypatch):
+    data_root = tmp_path / "inputs"
+    data_root.mkdir()
+    data = make_csv(name="inputs/data.csv")
+    started, release = _blocking_run_job(monkeypatch)
+    client = TestClient(
+        create_app(home=tmp_path / "state", data_root=data_root, token=TOKEN, max_queued=4)
+    )
+
+    payload = payload_for(data, seed=9)
+    first = client.post("/v1/jobs?background=true", json=payload, headers=HEADERS)
+    assert first.status_code == 202
+    assert started.wait(10)
+
+    again = client.post("/v1/jobs?background=true", json=payload, headers=HEADERS)
+    assert again.status_code == 202
+    assert again.json()["duplicate"] is True
+    assert again.json()["job_id"] == first.json()["job_id"]
+
+    release.set()
+    assert _wait_for_status(client, first.json()["job_id"])["status"] == "completed"
+
+
+def test_restart_re_enqueues_queued_work_and_fails_interrupted_runs(make_csv, tmp_path):
+    from dshap.jobs import JobSpec, JobStore
+
+    data_root = tmp_path / "inputs"
+    data_root.mkdir()
+    data = make_csv(name="inputs/data.csv")
+    home = tmp_path / "state"
+
+    # Simulate a process that died: one job queued but never run, one left `running`.
+    store = JobStore(home)
+    queued = store.submit(JobSpec.from_dict(payload_for(data, seed=4)))
+    interrupted = store.submit(JobSpec.from_dict(payload_for(data, seed=5)))
+    store.mark_running(interrupted.job_id)
+
+    client = TestClient(create_app(home=home, data_root=data_root, token=TOKEN))
+
+    assert _wait_for_status(client, queued.job_id)["status"] == "completed"
+    body = client.get(f"/v1/jobs/{interrupted.job_id}", headers=HEADERS).json()
+    assert body["status"] == "failed"
+    assert "server restart" in body["error"]
