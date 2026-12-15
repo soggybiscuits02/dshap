@@ -23,14 +23,20 @@ re-deriving every published leaf.
 
 ## Layout
 
-- `src/main.nr` — circuit entry point plus one `#[test]` witness test
+- `src/main.nr` — anonymous-claim circuit plus one `#[test]` witness test
   (`test_claim_flow_happy_path`)
 - `Nargo.toml` — `dshap_zk_claim`, Noir 1.0 `bin` package
+- `shapley_derivation/` — **does not compile** and is not used by any contract.
+  Its header claims an RFC 6962 root, but the code hashes raw field values with
+  SHA-256, so the two disagree. Treat it as a design sketch, not a component.
 
 ## Status / verification
 
-- `nargo compile` — clean (tested with Noir v1.0.0).
-- `nargo test` — passes the happy-path witness test.
+- Compiles under `@noir-lang/noir_wasm` 1.0.0 with `poseidon` v0.4.0. `nargo` is
+  not run in CI. Under 0.33 and 0.39 it does not compile: `poseidon` v0.4.0 needs
+  compiler 0.34 or later, and 0.39 fails to parse parts of it.
+- `nargo test` runs the happy-path witness test. Not re-run in the session that
+  recorded this status.
 - **Not done:** `nargo prove` against a real claim, verification-key generation,
   UltraHonk/Groth16 verifier wiring into `ZkVerifiableDataEscrow`, and any audit.
   Do not deploy with real value.

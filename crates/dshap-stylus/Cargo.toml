@@ -17,6 +17,8 @@ stylus-sdk = { version = "0.4", optional = true }
 # WASM (dev-dependencies never enter the artifact).
 [dev-dependencies]
 light-poseidon = "0.5"
+# Reads the shared cross-language vectors in tests/vectors/.
+serde_json = "1.0"
 # Must match light-poseidon 0.5's ark version (0.6) so the `Fr` types unify.
 ark-bn254 = "0.6"
 ark-ff = "0.6"

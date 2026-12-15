@@ -12,10 +12,12 @@ while editing a file creates a new one.
 
 from __future__ import annotations
 
+import builtins
 import ctypes
 import json
 import os
 import sqlite3
+import tempfile
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
@@ -31,7 +33,6 @@ from dshap.ingest import (
     EmbeddingData,
     EmbeddingError,
     IngestError,
-    TabularData,
     file_sha256,
     read_csv,
     read_embeddings,
@@ -87,6 +88,10 @@ class AdmissionError(RuntimeError):
 
 class JobConflictError(RuntimeError):
     """Raised when a job completes while another process is trying to run it."""
+
+
+# Similarity dtype used for every exact kNN job. Recorded in the manifest.
+KNN_PRECISION: Literal["float32", "float64"] = "float32"
 
 
 def default_home() -> Path:
@@ -339,6 +344,7 @@ class JobSpec:
 
     def _identity_payload(self) -> dict[str, object]:
         payload = self.to_dict()
+        payload["engine_version"] = __version__
         data_path = Path(self.data).resolve()
         payload["data"] = str(data_path)
         payload["data_sha256"] = file_sha256(data_path)
@@ -358,21 +364,37 @@ class JobSpec:
             raise JobError(f"cannot read job inputs: {exc}") from exc
         return hashlib.sha256(canonical_dumps(payload).encode("utf-8")).hexdigest()
 
-    def cache_namespace(self) -> str:
+    def input_sha256(self) -> dict[str, str | None]:
+        """Content hashes of the data and label files as they are now."""
+        try:
+            return {
+                "data": file_sha256(Path(self.data).resolve()),
+                "labels": (
+                    file_sha256(Path(self.labels).resolve()) if self.labels is not None else None
+                ),
+            }
+        except OSError as exc:
+            raise JobError(f"cannot read job inputs: {exc}") from exc
+
+    def cache_namespace(self, input_sha256: Mapping[str, str | None] | None = None) -> str:
         """Namespace for coalition values that survive parameter changes.
 
         The number of permutations is deliberately excluded: coalition values do
-        not depend on how many orderings will eventually be sampled.
+        not depend on how many orderings will eventually be sampled. Pass
+        ``input_sha256`` (from the snapshot a job actually reads) so the namespace
+        describes the bytes that were used, not a second read of the file.
+        The namespace includes the engine version, so an upgraded engine does not
+        reuse coalition values computed by an older one.
         """
         import hashlib
 
         try:
+            hashes = self.input_sha256() if input_sha256 is None else dict(input_sha256)
             payload = {
+                "engine_version": __version__,
                 "estimator": self.estimator,
-                "data_sha256": file_sha256(Path(self.data).resolve()),
-                "labels_sha256": (
-                    file_sha256(Path(self.labels).resolve()) if self.labels is not None else None
-                ),
+                "data_sha256": hashes["data"],
+                "labels_sha256": hashes.get("labels"),
                 "label_column": self.label_column,
                 "feature_columns": list(self.feature_columns) if self.feature_columns else None,
                 "model": self.model,
@@ -479,13 +501,19 @@ class JobStore:
         avoid reading every input file a second time; it must be the digest of
         ``spec`` (the API computes it once when queueing a background job).
         """
+        return self.submit_recorded(spec, config_hash=config_hash)[0]
+
+    def submit_recorded(
+        self, spec: JobSpec, *, config_hash: str | None = None
+    ) -> tuple[JobRecord, bool]:
+        """As :meth:`submit`, also reporting whether this call created the row."""
         digest = spec.config_hash() if config_hash is None else config_hash
         with self._connect() as connection:
             existing = connection.execute(
                 "SELECT * FROM jobs WHERE config_hash = ?", (digest,)
             ).fetchone()
             if existing is not None:
-                return self._record(existing)
+                return self._record(existing), False
             job_id = digest[:32]
             connection.execute(
                 """
@@ -500,7 +528,7 @@ class JobStore:
             ).fetchone()
         if row is None:  # pragma: no cover - insert followed by select
             raise JobConflictError(f"failed to create job {job_id}")
-        return self._record(row)
+        return self._record(row), True
 
     def _record(self, row: sqlite3.Row) -> JobRecord:
         status = cast(JobStatus, row["status"])
@@ -530,6 +558,14 @@ class JobStore:
         with self._connect() as connection:
             rows = connection.execute(
                 "SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?", (limit,)
+            ).fetchall()
+        return [self._record(row) for row in rows]
+
+    def pending(self) -> builtins.list[JobRecord]:
+        """Queued and running rows, oldest first. Used to reconcile after a restart."""
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM jobs WHERE status IN ('queued', 'running') ORDER BY created_at ASC"
             ).fetchall()
         return [self._record(row) for row in rows]
 
@@ -587,22 +623,114 @@ def _check_path(path: str, name: str) -> Path:
     return resolved
 
 
-def _read_tabular(spec: JobSpec) -> tuple[TabularData, TabularData]:
-    source = _check_path(spec.data, "data")
-    data = read_csv(
-        source,
-        label_column=spec.label_column or "",
-        feature_columns=list(spec.feature_columns) if spec.feature_columns else None,
-    )
-    return train_validation_split(
-        data, validation_fraction=spec.validation_fraction, seed=spec.seed
-    )
+@dataclass(frozen=True, slots=True)
+class _Inputs:
+    """Private snapshot copies of a job's inputs, hashed as they were copied.
+
+    Every byte the job reads comes from these copies, and every hash recorded
+    in the manifest is the hash of those same bytes. A file that changes on
+    disk during the run therefore cannot change the result or its identity.
+    """
+
+    data: Path
+    data_sha256: str
+    labels: Path | None
+    labels_sha256: str | None
+
+    def hashes(self) -> dict[str, str | None]:
+        return {"data": self.data_sha256, "labels": self.labels_sha256}
 
 
-def _read_embeddings(spec: JobSpec) -> tuple[EmbeddingData, EmbeddingData]:
-    if spec.labels is None:
+def _snapshot_one(source: str, scratch: Path, name: str) -> tuple[Path, str]:
+    import hashlib
+
+    origin = _check_path(source, name)
+    # Keep the suffix: the loaders choose their parser from it.
+    copy = scratch / f"{name}{origin.suffix}"
+    digest = hashlib.sha256()
+    try:
+        with origin.open("rb") as reader, copy.open("wb") as writer:
+            while block := reader.read(1 << 20):
+                digest.update(block)
+                writer.write(block)
+    except OSError as exc:
+        raise JobError(f"cannot snapshot {name} input {source}: {exc}") from exc
+    return copy, digest.hexdigest()
+
+
+def _snapshot_inputs(
+    spec: JobSpec, scratch: Path, expected: Mapping[str, str | None] | None
+) -> _Inputs:
+    data_path, data_hash = _snapshot_one(spec.data, scratch, "data")
+    labels_path: Path | None = None
+    labels_hash: str | None = None
+    if spec.labels is not None:
+        labels_path, labels_hash = _snapshot_one(spec.labels, scratch, "labels")
+    if expected is not None:
+        for key, actual in (("data", data_hash), ("labels", labels_hash)):
+            wanted = expected.get(key)
+            if wanted is not None and wanted != actual:
+                raise JobError(
+                    f"{key} input changed after the job was submitted "
+                    f"(expected {wanted}, read {actual}); resubmit the job"
+                )
+    return _Inputs(data_path, data_hash, labels_path, labels_hash)
+
+
+def _split_sizes(n: int, validation_fraction: float) -> tuple[int, int]:
+    """Train and validation sizes, matching the ingest split arithmetic exactly."""
+    if not 0.0 < validation_fraction < 1.0:
+        raise JobError(f"validation_fraction must be in (0, 1), got {validation_fraction}")
+    if n < 2:
+        raise JobError(f"at least 2 rows are required, got {n}")
+    validation = min(max(round(n * validation_fraction), 1), n - 1)
+    return n - validation, validation
+
+
+def _preflight_knn(spec: JobSpec, inputs: _Inputs) -> tuple[int, int, int, int]:
+    """Row and dimension counts from the ``.npy`` header, without loading values."""
+    try:
+        shape = np.load(inputs.data, mmap_mode="r", allow_pickle=False).shape
+    except (OSError, ValueError) as exc:
+        raise JobError(f"cannot read embeddings: {exc}") from exc
+    if len(shape) != 2:
+        raise JobError(f"embeddings must be 2-D, got shape {shape}")
+    n, dim = int(shape[0]), int(shape[1])
+    n_train, n_queries = _split_sizes(n, spec.validation_fraction)
+    return n, dim, n_train, n_queries
+
+
+def _preflight_tabular(spec: JobSpec, inputs: _Inputs) -> tuple[int, int, int, int, int]:
+    """Row, feature and class counts from one streaming pass over the CSV."""
+    import csv
+
+    try:
+        with inputs.data.open("r", encoding="utf-8", newline="") as handle:
+            reader = csv.DictReader(handle)
+            headers = list(reader.fieldnames or [])
+            label = spec.label_column or ""
+            if label not in headers:
+                raise JobError(f"label column {label!r} not in {headers}")
+            features = (
+                list(spec.feature_columns)
+                if spec.feature_columns
+                else [name for name in headers if name != label]
+            )
+            n = 0
+            classes: set[str | None] = set()
+            for record in reader:
+                n += 1
+                classes.add(record.get(label))
+    except (OSError, UnicodeDecodeError, csv.Error) as exc:
+        raise JobError(f"cannot read tabular data: {exc}") from exc
+    n_train, n_queries = _split_sizes(n, spec.validation_fraction)
+    return n, len(features), n_train, n_queries, len(classes)
+
+
+def _read_embeddings(spec: JobSpec, inputs: _Inputs) -> tuple[EmbeddingData, EmbeddingData]:
+    if inputs.labels is None:
         raise JobError("knn jobs require --labels")
-    data = read_embeddings(_check_path(spec.data, "data"), _check_path(spec.labels, "labels"))
+    data = read_embeddings(inputs.data, inputs.labels)
     return train_validation_split_embeddings(
         data, validation_fraction=spec.validation_fraction, seed=spec.seed
     )
@@ -685,6 +813,48 @@ def execute(
     max_memory_bytes: int | None = None,
     max_rows: int | None = None,
     config_hash: str | None = None,
+    expected_inputs: Mapping[str, str | None] | None = None,
+) -> JobResult:
+    """Run a job from a verified snapshot of its inputs.
+
+    ``expected_inputs`` are the content hashes taken when the job was submitted
+    (see :meth:`JobSpec.input_sha256`). If the bytes read differ, the job is
+    refused rather than run under the wrong identity.
+
+    Raises:
+        JobError: On invalid or missing inputs, or inputs changed since submission.
+        AdmissionError: When the projected footprint exceeds the budget. This is
+            decided from file headers before any value array is loaded.
+        ManifestError: When Shapley values cannot be converted to a payout.
+    """
+    home_path = default_home() if home is None else Path(home)
+    memory_limit = default_max_memory_bytes() if max_memory_bytes is None else max_memory_bytes
+    row_limit = default_max_rows() if max_rows is None else max_rows
+    if memory_limit < 1:
+        raise JobError(f"max_memory_bytes must be positive, got {memory_limit}")
+    if row_limit < 1:
+        raise JobError(f"max_rows must be positive, got {row_limit}")
+    digest = spec.config_hash() if config_hash is None else config_hash
+    with tempfile.TemporaryDirectory(prefix="dshap-inputs-") as scratch:
+        inputs = _snapshot_inputs(spec, Path(scratch), expected_inputs)
+        return _execute_snapshot(
+            spec,
+            inputs,
+            digest=digest,
+            home_path=home_path,
+            memory_limit=memory_limit,
+            row_limit=row_limit,
+        )
+
+
+def _execute_snapshot(
+    spec: JobSpec,
+    inputs: _Inputs,
+    *,
+    digest: str,
+    home_path: Path,
+    memory_limit: int,
+    row_limit: int,
 ) -> JobResult:
     """Run a job and write ``values.json`` and ``manifest.json`` under ``home``.
 
@@ -699,20 +869,22 @@ def execute(
         AdmissionError: When the projected footprint exceeds the budget.
         ManifestError: When Shapley values cannot be converted to a payout.
     """
-    home_path = default_home() if home is None else Path(home)
-    memory_limit = default_max_memory_bytes() if max_memory_bytes is None else max_memory_bytes
-    row_limit = default_max_rows() if max_rows is None else max_rows
-    if memory_limit < 1:
-        raise JobError(f"max_memory_bytes must be positive, got {memory_limit}")
-    if row_limit < 1:
-        raise JobError(f"max_rows must be positive, got {row_limit}")
-
-    digest = spec.config_hash() if config_hash is None else config_hash
     job_id = digest[:32]
     run_dir = home_path / "runs" / job_id
 
     if spec.estimator == "knn":
-        knn_train, knn_validation = _read_embeddings(spec)
+        n_all, dim_pre, n_train_pre, n_queries_pre = _preflight_knn(spec, inputs)
+        _check_admission(
+            spec,
+            n_rows=n_all,
+            dim=dim_pre,
+            n_train=n_train_pre,
+            n_queries=n_queries_pre,
+            n_classes=0,
+            limit=memory_limit,
+            max_rows=row_limit,
+        )
+        knn_train, knn_validation = _read_embeddings(spec, inputs)
         if knn_train.n < 1 or knn_validation.n < 1:
             raise JobError("knn jobs need at least one training and one validation row")
         _check_admission(
@@ -738,6 +910,7 @@ def execute(
             max_queries=spec.max_queries,
             seed=spec.seed,
             backend=cast(KNNBackend, spec.backend),
+            precision=KNN_PRECISION,
         )
         phi = np.asarray(knn_result.phi, dtype=np.float64)
         stderr = np.zeros(knn_train.n, dtype=np.float64)
@@ -756,14 +929,24 @@ def execute(
         row_ids = knn_train.row_ids
         row_hashes = knn_train.row_sha256
         data_hashes = {
-            "file_sha256": file_sha256(Path(spec.data)),
-            "labels_sha256": file_sha256(Path(cast(str, spec.labels))),
+            "file_sha256": inputs.data_sha256,
+            "labels_sha256": inputs.labels_sha256,
         }
         run_model = "knn"
     else:
-        source = _check_path(spec.data, "data")
+        n_all, dim_pre, n_train_pre, n_queries_pre, n_classes_pre = _preflight_tabular(spec, inputs)
+        _check_admission(
+            spec,
+            n_rows=n_all,
+            dim=dim_pre,
+            n_train=n_train_pre,
+            n_queries=n_queries_pre,
+            n_classes=n_classes_pre,
+            limit=memory_limit,
+            max_rows=row_limit,
+        )
         full = read_csv(
-            source,
+            inputs.data,
             label_column=spec.label_column or "",
             feature_columns=list(spec.feature_columns) if spec.feature_columns else None,
         )
@@ -803,7 +986,10 @@ def execute(
             }
         else:
             cache = (
-                SqliteValueCache(home_path / "cache.sqlite", namespace=spec.cache_namespace())
+                SqliteValueCache(
+                    home_path / "cache.sqlite",
+                    namespace=spec.cache_namespace(inputs.hashes()),
+                )
                 if spec.workers == 1
                 else None
             )
@@ -836,7 +1022,7 @@ def execute(
             }
         row_ids = tabular_train.row_ids
         row_hashes = tabular_train.row_sha256
-        data_hashes = {"file_sha256": file_sha256(Path(spec.data))}
+        data_hashes = {"file_sha256": inputs.data_sha256}
         run_model = spec.model
 
     run_block: dict[str, object] = {
@@ -848,6 +1034,18 @@ def execute(
         "model": run_model,
         "validation_fraction": spec.validation_fraction,
     }
+    if spec.estimator == "knn":
+        # Everything an independent re-execution needs. Without these the
+        # verifier cannot reproduce query subsampling or the similarity dtype.
+        run_block.update(
+            {
+                "k": spec.k,
+                "max_queries": spec.max_queries,
+                "backend": spec.backend,
+                "precision": KNN_PRECISION,
+                "query_batch_size": diagnostics["query_batch_size"],
+            }
+        )
     metadata: dict[str, object] = {
         "engine": _engine_metadata(),
         "run": run_block,
@@ -909,6 +1107,7 @@ def _execute_locked(
     home: Path,
     max_memory_bytes: int | None,
     max_rows: int | None,
+    expected_inputs: Mapping[str, str | None] | None = None,
 ) -> JobResult:
     """Claim, execute, and record one job. Caller holds the run-directory lock."""
     registry.mark_running(record.job_id)
@@ -919,6 +1118,7 @@ def _execute_locked(
             max_memory_bytes=max_memory_bytes,
             max_rows=max_rows,
             config_hash=record.config_hash,
+            expected_inputs=expected_inputs,
         )
     except BaseException as exc:
         registry.mark_failed(record.job_id, f"{type(exc).__name__}: {exc}")
@@ -956,6 +1156,7 @@ def run_job(
     registry = JobStore(home_path) if store is None else store
     if store is not None and home is None:
         home_path = registry.home
+    expected_inputs = spec.input_sha256()
     record = registry.submit(spec, config_hash=config_hash)
     if record.status == "completed":
         return _load_result(record, home_path)
@@ -976,6 +1177,7 @@ def run_job(
                 home=home_path,
                 max_memory_bytes=max_memory_bytes,
                 max_rows=max_rows,
+                expected_inputs=expected_inputs,
             )
     except LockUnavailableError as exc:
         raise JobConflictError(str(exc)) from exc

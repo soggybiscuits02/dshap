@@ -38,9 +38,18 @@ jobs:
           uv run --no-sync mypy
           uv run --no-sync pytest --cov=dshap
 
+  # Gate 1: the full CI matrix (Rust, Stylus, Foundry, Python lint/engine,
+  # wheels) on this exact tag. A publish that skips any of these would ship
+  # code whose other components were never tested. The called workflow needs
+  # `contents: write` only because ci.yml declares it at the top level.
+  ci:
+    name: Full CI matrix
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: write
   publish:
     name: Publish sdist + wheels to PyPI
-    needs: verify
+    needs: [ci, verify]
     runs-on: ubuntu-latest
     environment: pypi
     steps:

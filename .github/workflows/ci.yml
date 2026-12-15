@@ -9,6 +9,8 @@ on:
   # Manual only: runs the real-data KNN benchmark job below. Other jobs also
   # run on a manual dispatch, since they are not gated on the event.
   workflow_dispatch:
+  # Called by publish.yml so a tag cannot publish unless the whole matrix passed.
+  workflow_call:
 
 permissions:
   contents: write

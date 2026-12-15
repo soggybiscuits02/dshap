@@ -71,12 +71,23 @@ user should never inherit a web server or a model download.
 
 ### 8. Verifiable outputs
 
-Every job writes a canonical `manifest.json` whose self-hash, Merkle root, payout
-weights and integer apportionment can be recomputed offline with
-`dshap manifest verify`. Tampering with a row, a value or a payout fails
-verification; the manifest is not trusted because it was produced locally. Reuse
-and proof endpoints verify the manifest before serving it, so a modified artifact
-cannot be laundered through a stale job row.
+Every job writes a canonical `manifest.json`. Two checks exist, and they answer
+different questions:
+
+- `verify_manifest` / `dshap manifest verify` check **internal consistency only**:
+  the self-hash, Merkle root, basis-point apportionment and payee totals agree
+  with each other. A producer who rewrites a `phi` and recomputes every hash
+  passes this check. It proves nothing about whether the values are correct.
+- `verify_manifest_from_data` / `verify_knn_files` (kNN manifests) **re-execute**
+  the valuation from the raw inputs. The raw bytes must match the recorded file
+  hash and the dataset Merkle root. Every `phi` must match within
+  `rtol=1e-6, atol=1e-7` (bit-identical on the same runner), and every
+  `payout_bps` and payee total must match within `bps_tolerance` (default 0).
+  Exact-estimator manifests cannot be re-executed this way.
+
+Reuse and proof endpoints verify the manifest's internal consistency before
+serving it, so a modified artifact cannot be laundered through a stale job row.
+The re-execution check is not run by the API and has no CLI flag yet.
 
 ### 9. Pruning write boundary
 
@@ -104,7 +115,9 @@ over the filtered `values.json` rather than treating the report as a signature.
 
 ## 10. ZK claim circuit (Noir)
 
-`zk/shapley_derivation/src/main.nr` implements the anonymous-claim circuit. What it proves, exactly:
+`zk/src/main.nr` is the anonymous-claim circuit. The separate
+`zk/shapley_derivation/` circuit is **not** a working component; see the status
+below. What the anonymous-claim circuit proves, exactly:
 
 - **Leaf commitment**: `Poseidon(secret, dataset_id, shapley_bps, recipient)` is
   inside the Merkle root. Because `recipient` is *inside* the leaf, a proof
@@ -118,11 +131,23 @@ over the filtered `values.json` rather than treating the report as a signature.
 - **Range checks**: `shapley_bps` is constrained to `(0, 10000]` and
   `recipient` to the uint160 address space, matching the on-chain truncation.
 
-Verification status (Noir v1.0.0): `nargo compile` is clean and `nargo test`
-passes the one end-to-end witness test (`test_claim_flow_happy_path`), which
-exercises nullifier recomputation, the padded 20-level Merkle path, and the
-bounded `shapley_bps` range. No proof has ever been generated against this
-circuit, and it has not been audited. Do not deploy with real value.
+Verification status, anonymous claim circuit (`zk/src`):
+
+- Compiles under `@noir-lang/noir_wasm` 1.0.0 with `poseidon` v0.4.0 (checked in
+  this session). `nargo` itself is not run in CI, so there is no CI compile gate.
+  It does not compile under noir_wasm 0.33 or 0.39: `poseidon` v0.4.0 needs a
+  compiler at or above 0.34, and 0.39 fails to parse parts of it.
+- `nargo test` runs `test_claim_flow_happy_path`. This was not re-run in the
+  session that recorded this status.
+- No proof has been generated against this circuit. It has not been audited. Do
+  not deploy with real value.
+
+Verification status, derivation circuit (`zk/shapley_derivation`): **does not
+compile.** Under noir_wasm 1.0.0 it fails on an undefined `keccak256`, an
+undefined `MAX_PROOF_DEPTH`, Field-typed comparisons, and duplicate definitions.
+Its header states an RFC 6962 dataset root, but the code computes SHA-256 over
+raw field values, so the header and the code disagree. Nothing in `contracts/`
+references it. Treat it as an unfinished design sketch. No CI step compiles it.
 
 What the circuit does **not** prove is considered in the next section.
 
@@ -147,8 +172,10 @@ Mitigations, in increasing order of strength:
    estimator are public; any auditor can recompute the phi values and compare
    against the committed bps. Misbehavior is *detectable*, not *prevented*.
 2. **Challenge window (partially shipped).** `DatasetRegistry` has a
-   `challengeRoot` / `resolveChallenge` path. Today it is a governance hook
-   only — there is no in-contract verifier of a recomputation. Wiring a
+   `challengeDataset` / `resolveChallenge` path. Bonds are pull-withdrawn via
+   `withdrawBonds()`, and an unresolved challenge can be expired by anyone via
+   `abandonChallenge` after the deadline. Today the resolver is a governance
+   hook only; there is no in-contract verifier of a recomputation. Wiring a
    challenger that submits one incorrect row's phi with an execution trace and
    gets the root slashed is the natural next step.
 3. **ZK proof of the backward recurrence.** The O(N log N) KNN ordering and the

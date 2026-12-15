@@ -7,6 +7,8 @@ remappings = [
     "@openzeppelin/=lib/openzeppelin-contracts/",
 ]
 viaIR = true
+# Read-only access to the shared cross-language vectors (tests/vectors/).
+fs_permissions = [{ access = "read", path = "../tests/vectors" }]
 optimizer = true
 
 [dependencies]

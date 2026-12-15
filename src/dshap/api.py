@@ -167,6 +167,7 @@ def create_app(
     max_memory_bytes: int | None = None,
     max_rows: int | None = None,
     max_body_bytes: int = 1_048_576,
+    max_queued: int = 32,
 ) -> FastAPI:
     """Build the API application.
 
@@ -179,6 +180,8 @@ def create_app(
         max_memory_bytes: Admission budget; defaults to 60% of physical RAM.
         max_rows: Row cap; defaults to ``DSHAP_MAX_ROWS`` or one million.
         max_body_bytes: Maximum accepted request body, checked while streaming.
+        max_queued: Background jobs allowed to wait. A submission beyond this is
+            answered 503 with ``Retry-After`` instead of growing memory.
 
     Raises:
         RuntimeError: When binding a non-loopback address without a token.
@@ -247,7 +250,12 @@ def create_app(
     # Execution stays serialised: one slot, one job. That is a deliberate
     # admission decision (see docs/SECURITY.md), not an oversight -- the budget
     # is sized for one heavy job, so accepting two would defeat it.
-    job_queue: queue.Queue[tuple[JobSpec, str, str]] = queue.Queue()
+    # Bounded: an unbounded queue turns a burst of submissions into unbounded
+    # memory and an unbounded wait. A full queue answers 503 and the job is
+    # recorded as failed, so a later resubmission can retry it.
+    if max_queued < 1:
+        raise ValueError(f"max_queued must be at least 1, got {max_queued}")
+    job_queue: queue.Queue[tuple[JobSpec, str, str]] = queue.Queue(maxsize=max_queued)
     cancelled: set[str] = set()
     cancel_lock = threading.Lock()
     worker: list[threading.Thread] = []
@@ -285,9 +293,9 @@ def create_app(
             finally:
                 job_queue.task_done()
 
-    def _submit(spec: JobSpec) -> JobRecord:
+    def _submit(spec: JobSpec) -> tuple[JobRecord, bool]:
         try:
-            return store.submit(spec)
+            return store.submit_recorded(spec)
         except (JobError, ValueError) as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
         except OSError as exc:
@@ -332,6 +340,35 @@ def create_app(
                 ) from exc
         return result.summary()
 
+    def _reconcile_after_restart() -> None:
+        """Rebuild the queue from the job store after a process restart.
+
+        The in-memory queue dies with the process, but the SQLite rows do not.
+        ``queued`` rows carry their full spec, so they are re-enqueued. ``running``
+        rows belonged to a process that is gone; they are marked failed with a
+        message saying so. A resubmission then resumes them from their checkpoint
+        when the estimator supports one. Assumes one API process per home.
+        """
+        for record in store.pending():
+            if record.status == "running":
+                store.mark_failed(
+                    record.job_id,
+                    "interrupted by a server restart; resubmit to resume",
+                )
+                continue
+            try:
+                spec = JobSpec.from_dict(record.spec)
+                job_queue.put_nowait((spec, record.job_id, record.config_hash))
+            except (JobError, TypeError, ValueError, queue.Full) as exc:
+                store.mark_failed(
+                    record.job_id,
+                    f"not re-queued after a server restart: {exc}; resubmit",
+                )
+                continue
+            _ensure_worker()
+
+    _reconcile_after_restart()
+
     @app.post("/v1/jobs", status_code=status.HTTP_200_OK)
     def submit_job(
         payload: dict[str, object],
@@ -347,14 +384,33 @@ def create_app(
         if not background:
             return _execute_sync(spec)
 
-        record = _submit(spec)
+        record, inserted = _submit(spec)
         if record.status == "completed":
             # Content-addressed hit: the work already exists, so answer with it.
             return _execute_sync(spec, record.config_hash)
 
-        _ensure_worker()
-        job_queue.put((spec, record.job_id, record.config_hash))
         response.status_code = status.HTTP_202_ACCEPTED
+        if not inserted and record.status in ("queued", "running"):
+            # Same content as a job already in flight: do not enqueue it twice.
+            return {
+                "job_id": record.job_id,
+                "config_hash": record.config_hash,
+                "status": record.status,
+                "queued": record.status == "queued",
+                "duplicate": True,
+                "poll": f"/v1/jobs/{record.job_id}",
+            }
+
+        _ensure_worker()
+        try:
+            job_queue.put_nowait((spec, record.job_id, record.config_hash))
+        except queue.Full:
+            store.mark_failed(record.job_id, "rejected: the job queue is full")
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=f"job queue is full ({max_queued} waiting); retry later",
+                headers={"Retry-After": "30"},
+            ) from None
         return {
             "job_id": record.job_id,
             "config_hash": record.config_hash,
