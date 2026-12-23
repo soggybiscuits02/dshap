@@ -1,9 +1,11 @@
 name: dshap Production CI & Release
 
 on:
+  # No `tags` trigger here: a tag push runs this matrix only through publish.yml's
+  # `ci` job (workflow_call). Triggering on both would run build-release-wheels,
+  # and its release upload, twice for the same tag.
   push:
     branches: [main]
-    tags: ["v*"]
   pull_request:
     branches: [main]
   # Manual only: runs the real-data KNN benchmark job below. Other jobs also

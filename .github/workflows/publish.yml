@@ -39,7 +39,8 @@ jobs:
           uv run --no-sync pytest --cov=dshap
 
   # Gate 1: the full CI matrix (Rust, Stylus, Foundry, Python lint/engine,
-  # wheels) on this exact tag. A publish that skips any of these would ship
+  # wheels) on this exact tag. ci.yml has no tag trigger of its own, so the wheel
+  # upload in it runs once, here. A publish that skips any of these would ship
   # code whose other components were never tested. The called workflow needs
   # `contents: write` only because ci.yml declares it at the top level.
   ci:
