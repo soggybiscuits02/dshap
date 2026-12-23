@@ -73,7 +73,10 @@ jobs:
       # VIRTUAL_ENV), so `uv venv` here fails with "a virtual environment already
       # exists". Install into the venv the action made.
       - name: Install lint and type tools
-        run: uv pip install ruff mypy numpy fastapi pydantic python-multipart
+        # Pinned to the uv.lock versions. Unpinned, the job picked up mypy 2.5.0,
+        # which reports two spurious no-any-return errors in knn/exact.py that
+        # 2.4.1 (the locked version) does not. Keep these in step with uv.lock.
+        run: uv pip install ruff==0.17.6 mypy==2.4.1 numpy==2.4.6 fastapi==0.165.0 pydantic==2.14.4 python-multipart==0.0.34
       - name: Ruff (lint)
         run: uv run --no-sync ruff check .
       - name: Mypy (strict)
