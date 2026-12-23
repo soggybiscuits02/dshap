@@ -1,8 +1,8 @@
 //! Manifest-to-Escrow bridge.
 //!
-//! Reads a `values.json` (from dshap-engine's `ValuesTable`) and a
-//! `manifest.json`, builds a Shapley-weighted Merkle tree where each leaf is
-//! `keccak256(abi.encode(contributor, datasetId, shapleyBps))`, and produces an
+//! Reads a `values.json` and the `manifest.json` built from it with contributor
+//! addresses. Builds an OpenZeppelin-compatible Merkle tree with one leaf per
+//! payee, using the payee split the manifest committed, and produces an
 //! `EscrowPlan` ready for Solidity deployment.
 //!
 //! The bridge is the off-chain half of the settlement hook: it turns the
@@ -102,8 +102,8 @@ pub struct PayoutEntryWithProof {
     pub contributor: String,
     /// Dataset identifier (metadata only — not part of the leaf hash).
     pub dataset_id: String,
-    /// SHA-256 of the contributor's dataset row.
-    pub row_sha256: String,
+    /// SHA-256 of each dataset row the payee owns, sorted.
+    pub row_sha256s: Vec<String>,
     /// Shapley value in basis points (part of the leaf preimage).
     pub shapley_bps: u128,
     /// `keccak256(bytes.concat(keccak256(abi.encode(index, account, bps))))` hex.
@@ -197,6 +197,29 @@ struct ManifestPayload {
     data: ManifestDataBlock,
     policy: String,
     totals: ManifestTotals,
+    #[serde(default)]
+    rows: Vec<ManifestRowRef>,
+    /// The committed per-payee split, present when the manifest was built with
+    /// contributor addresses. The escrow pays this split and nothing else.
+    #[serde(default)]
+    payees: Option<Vec<ManifestPayee>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[allow(dead_code)]
+struct ManifestRowRef {
+    row_id: String,
+    row_sha256: String,
+    #[serde(default)]
+    contributor: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[allow(dead_code)]
+struct ManifestPayee {
+    contributor: String,
+    payout_bps: u128,
+    rows: usize,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -214,11 +237,21 @@ struct ManifestTotals {
     payout_bps: u128,
 }
 
-/// Build an escrow plan from a values table and manifest.
+/// Build an escrow plan from a manifest and the values table it was built from.
+///
+/// The payout split is the manifest's committed `payees` block. It is not
+/// recomputed here, so the escrow pays exactly the split the manifest committed,
+/// under the manifest's own policy. A manifest without a `payees` block has no
+/// committed split, so this returns an error.
+///
+/// Checks: the manifest total is 10 000 bps; payee addresses are canonical,
+/// unique and sorted (a payee's leaf index is its position); payee bps sum to
+/// 10 000; every values row is a manifest row with the same hash and, where the
+/// values row names one, the same contributor; each payee's row count matches.
 ///
 /// # Arguments
 /// * `values_path` — path to `values.json`
-/// * `manifest_path` — path to `manifest.json`
+/// * `manifest_path` — path to `manifest.json`, built with contributor addresses
 /// * `dataset_id` — dataset identifier (will be keccak256-hashed to bytes32)
 /// * `token` — ERC20 reward token address (hex)
 /// * `total_pool` — total tokens to distribute (smallest unit)
@@ -242,16 +275,21 @@ pub fn build_escrow_plan(
     let manifest = read_manifest(manifest_path)?;
 
     if manifest.totals.payout_bps != 10_000 {
-        return Err(DshapCoreError::InvalidInput(
-            "manifest payout_bps must equal 10000".to_string(),
-        ));
+        return Err(invalid("manifest payout_bps must equal 10000"));
     }
+    let payees = manifest.payees.as_deref().ok_or_else(|| {
+        invalid(
+            "manifest has no payees block; rebuild it with contributor addresses \
+             (dshap manifest build --contributors)",
+        )
+    })?;
+    check_payees(payees)?;
+    check_rows_match(&values, &manifest, payees)?;
 
     // Dataset ID as bytes32 hex.
     let dataset_id_bytes32 = if dataset_id.len() == 64 {
         dataset_id.to_string()
     } else {
-        // Hash the string to bytes32.
         hex::encode(keccak256_of_string(dataset_id))
     };
 
@@ -264,81 +302,42 @@ pub fn build_escrow_plan(
     let data_merkle_root = Rfc6962Sha256Root::from_hex(&manifest.data.merkle_root)?;
     let dataset_root_hex = data_merkle_root.to_hex();
 
-    // Build payout entries from values rows, sorted by contributor for
-    // determinism. Every row must provide a real contributor address — no
-    // placeholders.
-    let mut entries: Vec<PayoutEntry> = values
-        .rows
-        .iter()
-        .map(|row| {
-            let contributor = parse_eth_address(&row.contributor.clone().unwrap_or_default())?;
-            // Phi -> basis points: proportional share of the positive phi.
-            let phi = row.phi;
-            let bps = if phi > 0.0 {
-                let total_positive: f64 = values.rows.iter().map(|r| r.phi.max(0.0)).sum();
-                if total_positive > 0.0 {
-                    (phi / total_positive * 10_000.0).round() as u128
-                } else {
-                    0
-                }
-            } else {
-                0
-            };
-            Ok(PayoutEntry {
-                contributor,
-                dataset_id: dataset_id_bytes32.clone(),
-                shapley_bps: bps,
-                row_sha256: row.row_sha256.clone(),
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    // Sort by contributor for deterministic tree.
-    entries.sort_by(|a, b| a.contributor.cmp(&b.contributor));
-
-    // Compute total bps and normalize to 10000 via largest remainder.
-    let total_raw: u128 = entries.iter().map(|e| e.shapley_bps).sum();
-    let normalized = normalize_bps(&entries, total_raw, 10_000);
-
-    // Build double-hashed, OZ-compatible Merkle leaves:
+    // Double-hashed, OZ-compatible leaves, one per payee, in committed order:
     //   leaf = keccak256(bytes.concat(keccak256(abi.encode(index, account, bps))))
-    // bps is u128 in the plan but u16 in the leaf preimage (Solidity uint256 is
-    // left-padded to 32 bytes, so bps <= 10000 fits in u16 byte-identically).
-    let mut leaves: Vec<String> = Vec::with_capacity(normalized.len());
-    let mut entry_map: BTreeMap<String, (u128, String)> = BTreeMap::new(); // contributor -> (bps, row_sha256)
-    for (index, entry) in normalized.iter().enumerate() {
-        let account = parse_eth_address_20(&entry.contributor)?;
-        let bps_u16: u16 = entry
-            .shapley_bps
-            .try_into()
-            .map_err(|_| DshapCoreError::Merkle(format!("bps {} exceeds u16", entry.shapley_bps)))?;
-        let leaf_hash = hex::encode(compute_oz_leaf_hash(index, account, bps_u16));
-        leaves.push(leaf_hash.clone());
-        entry_map.insert(
-            entry.contributor.clone(),
-            (entry.shapley_bps, entry.row_sha256.clone()),
-        );
+    let mut leaves: Vec<String> = Vec::with_capacity(payees.len());
+    for (index, payee) in payees.iter().enumerate() {
+        let account = parse_eth_address_20(&payee.contributor)?;
+        let bps: u16 = payee.payout_bps.try_into().map_err(|_| {
+            DshapCoreError::Merkle(format!("bps {} exceeds u16", payee.payout_bps))
+        })?;
+        leaves.push(hex::encode(compute_oz_leaf_hash(index, account, bps)));
     }
-
     let merkle_root = keccak_merkle_root(&leaves)?;
 
-    // Build proofs for each entry.
-    let mut entries_with_proof: Vec<PayoutEntryWithProof> = Vec::with_capacity(normalized.len());
-    for (index, entry) in normalized.iter().enumerate() {
-        // `leaves[index]` was computed with `compute_oz_leaf_hash` above.
-        let leaf_hash = leaves[index].clone();
+    // Row hashes per payee, sorted, so the plan lists them in a fixed order.
+    let mut row_hashes: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for row in &manifest.rows {
+        if let Some(owner) = &row.contributor {
+            row_hashes
+                .entry(owner.to_ascii_lowercase())
+                .or_default()
+                .push(row.row_sha256.clone());
+        }
+    }
+    for hashes in row_hashes.values_mut() {
+        hashes.sort();
+    }
+
+    let mut entries_with_proof: Vec<PayoutEntryWithProof> = Vec::with_capacity(payees.len());
+    for (index, payee) in payees.iter().enumerate() {
         let proof = keccak_merkle_proof(&leaves, index)?;
-        let (bps, row_sha256) = entry_map
-            .get(&entry.contributor)
-            .cloned()
-            .unwrap_or((0, String::new()));
         entries_with_proof.push(PayoutEntryWithProof {
             index: index as u64,
-            contributor: entry.contributor.clone(),
+            contributor: payee.contributor.clone(),
             dataset_id: dataset_id_bytes32.clone(),
-            shapley_bps: bps,
-            row_sha256,
-            leaf_hash,
+            shapley_bps: payee.payout_bps,
+            row_sha256s: row_hashes.get(&payee.contributor).cloned().unwrap_or_default(),
+            leaf_hash: leaves[index].clone(),
             proof: proof
                 .steps
                 .into_iter()
@@ -372,63 +371,98 @@ pub fn build_escrow_plan(
     })
 }
 
-/// Normalize raw bps to exactly `target_bps` using largest remainder.
-///
-/// Errors when `total_raw == 0` — there is no Shapley utility to distribute,
-/// so falling back to an equal split would pay worthless rows at the expense
-/// of valuable ones. Callers must handle the zero-utility case explicitly.
-fn normalize_bps(entries: &[PayoutEntry], total_raw: u128, target_bps: u128) -> Vec<PayoutEntry> {
-    if total_raw == 0 {
-        // No utility to distribute: every entry gets 0. No equal-split
-        // fallback, because contributors worth 1:2:7 must not be paid
-        // 3334/3333/3333 when their scores are all below the noise floor.
-        let mut result = entries.to_vec();
-        for item in result.iter_mut() {
-            item.shapley_bps = 0;
+fn invalid(message: impl Into<String>) -> DshapCoreError {
+    DshapCoreError::InvalidInput(message.into())
+}
+
+/// Payee list checks: canonical, unique, sorted, and summing to 10 000 bps.
+fn check_payees(payees: &[ManifestPayee]) -> Result<()> {
+    if payees.is_empty() {
+        return Err(invalid("manifest payees block is empty"));
+    }
+    let mut total: u128 = 0;
+    let mut previous: Option<[u8; 20]> = None;
+    for payee in payees {
+        let account = parse_eth_address_20(&payee.contributor)?;
+        if payee.contributor != format!("0x{}", hex::encode(account)) {
+            return Err(invalid(format!(
+                "payee address {} must be lowercase 0x-prefixed hex",
+                payee.contributor
+            )));
         }
-        return result;
+        if previous.is_some_and(|prev| account <= prev) {
+            return Err(invalid("payees must be unique and sorted by address"));
+        }
+        previous = Some(account);
+        total += payee.payout_bps;
     }
-
-    // Largest remainder apportionment.
-    let mut raw: Vec<(u128, u128, usize)> = entries
-        .iter()
-        .enumerate()
-        .map(|(i, e)| {
-            let raw_bps = e.shapley_bps * target_bps / total_raw;
-            let remainder = (e.shapley_bps * target_bps) % total_raw;
-            (raw_bps, remainder, i)
-        })
-        .collect();
-
-    let sum: u128 = raw.iter().map(|(r, _, _)| r).sum();
-    let mut dust = target_bps.saturating_sub(sum);
-
-    // Sort by remainder descending, tie-break by index.
-    raw.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
-
-    let mut result = entries.to_vec();
-    let n = result.len();
-    for (i, item) in result.iter_mut().enumerate() {
-        item.shapley_bps = raw
-            .iter()
-            .find(|(_, _, idx)| *idx == i)
-            .map(|(r, _, _)| *r)
-            .unwrap_or(0);
+    if total != 10_000 {
+        return Err(invalid(format!("payee bps sum to {total}, not 10000")));
     }
+    Ok(())
+}
 
-    // Distribute dust to the entries with the largest remainders
-    // (Hamilton's largest-remainder method), ties broken by index.
-    // `raw` is already sorted by remainder descending.
-    let dust_alloc = dust.min(n as u128);
-    for &(_, _, original_idx) in raw.iter().take(dust_alloc as usize) {
-        result[original_idx].shapley_bps += 1;
-        dust -= 1;
-        if dust == 0 {
-            break;
+/// Cross-check the values table against the manifest, and the payee counts.
+fn check_rows_match(
+    values: &ValuesTablePayload,
+    manifest: &ManifestPayload,
+    payees: &[ManifestPayee],
+) -> Result<()> {
+    if values.rows.len() != manifest.rows.len() {
+        return Err(invalid(format!(
+            "values has {} rows but the manifest has {}",
+            values.rows.len(),
+            manifest.rows.len()
+        )));
+    }
+    let mut by_id: BTreeMap<&str, &ManifestRowRef> = BTreeMap::new();
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for row in &manifest.rows {
+        if by_id.insert(row.row_id.as_str(), row).is_some() {
+            return Err(invalid(format!("manifest lists row {} twice", row.row_id)));
+        }
+        let owner = row
+            .contributor
+            .as_deref()
+            .ok_or_else(|| invalid(format!("manifest row {} has no contributor", row.row_id)))?;
+        *counts.entry(owner.to_ascii_lowercase()).or_insert(0) += 1;
+    }
+    for row in &values.rows {
+        let committed = by_id
+            .get(row.row_id.as_str())
+            .ok_or_else(|| invalid(format!("values row {} is not in the manifest", row.row_id)))?;
+        if committed.row_sha256 != row.row_sha256 {
+            return Err(invalid(format!(
+                "row {}: values hash differs from the manifest",
+                row.row_id
+            )));
+        }
+        if let (Some(claimed), Some(owner)) = (&row.contributor, &committed.contributor) {
+            if !claimed.eq_ignore_ascii_case(owner) {
+                return Err(invalid(format!(
+                    "row {}: contributor differs from the manifest",
+                    row.row_id
+                )));
+            }
         }
     }
-
-    result
+    if counts.len() != payees.len() {
+        return Err(invalid(format!(
+            "manifest rows name {} contributors but the payees block lists {}",
+            counts.len(),
+            payees.len()
+        )));
+    }
+    for payee in payees {
+        let rows = counts.get(&payee.contributor).copied().unwrap_or(0);
+        if rows != payee.rows {
+            return Err(invalid(format!(
+                "payee {}: manifest has {rows} rows, payees block says {}",
+                payee.contributor, payee.rows
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Public convenience wrapper: normalize raw f64 Shapley values to exact
@@ -555,6 +589,7 @@ pub fn oz_hash_pair(a: [u8; 32], b: [u8; 32]) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn account(addr: u16) -> [u8; 20] {
         let mut a = [0u8; 20];
@@ -567,107 +602,194 @@ mod tests {
         hex::decode(s).expect("valid 32-byte hex").try_into().expect("32 bytes")
     }
 
-    #[test]
-    fn normalize_bps_largest_remainder() {
-        let entries = vec![
-            PayoutEntry {
-                contributor: "a".to_string(),
-                dataset_id: "0".repeat(64),
-                shapley_bps: 100,
-                row_sha256: "0".repeat(64),
-            },
-            PayoutEntry {
-                contributor: "b".to_string(),
-                dataset_id: "0".repeat(64),
-                shapley_bps: 300,
-                row_sha256: "0".repeat(64),
-            },
-            PayoutEntry {
-                contributor: "c".to_string(),
-                dataset_id: "0".repeat(64),
-                shapley_bps: 600,
-                row_sha256: "0".repeat(64),
-            },
-        ];
-        let normalized = normalize_bps(&entries, 1000, 10_000);
-        let total: u128 = normalized.iter().map(|e| e.shapley_bps).sum();
-        assert_eq!(total, 10_000);
-        // Proportions: 10%, 30%, 60% -> 1000, 3000, 6000.
-        assert_eq!(normalized[0].shapley_bps, 1000);
-        assert_eq!(normalized[1].shapley_bps, 3000);
-        assert_eq!(normalized[2].shapley_bps, 6000);
+    /// Write a values/manifest pair to a fresh temporary directory.
+    fn write_fixture(name: &str, values: &str, manifest: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("dshap-bridge-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let values_path = dir.join("values.json");
+        let manifest_path = dir.join("manifest.json");
+        std::fs::write(&values_path, values).unwrap();
+        std::fs::write(&manifest_path, manifest).unwrap();
+        (dir, values_path, manifest_path)
+    }
+
+    /// OpenZeppelin `MerkleProof.processProof`: fold sibling hashes with sorted pairs.
+    /// Local on purpose: `crate::oz` is not declared in `lib.rs`, so it is not compiled.
+    fn fold_sorted_pairs(leaf: [u8; 32], siblings: &[[u8; 32]]) -> [u8; 32] {
+        use sha3::{Digest, Keccak256};
+        siblings.iter().fold(leaf, |acc, sib| {
+            let (lo, hi) = if acc <= *sib { (acc, *sib) } else { (*sib, acc) };
+            let mut hasher = Keccak256::new();
+            hasher.update(lo);
+            hasher.update(hi);
+            hasher.finalize().into()
+        })
+    }
+
+    fn addr(byte: &str) -> String {
+        format!("0x{}", byte.repeat(20))
+    }
+
+    fn row_hash(i: usize) -> String {
+        format!("{i:064x}")
+    }
+
+    /// Four rows, three payees: A owns rows 0 and 1, B owns row 2, C owns row 3.
+    /// The payee block carries the split the manifest committed.
+    fn four_row_fixture() -> (String, String) {
+        let owners = [addr("11"), addr("11"), addr("22"), addr("33")];
+        let values_rows: Vec<String> = owners
+            .iter()
+            .enumerate()
+            .map(|(i, owner)| {
+                format!(
+                    r#"{{"row_id": "row-{i:06}", "row_sha256": "{}", "phi": 1.0, "stderr": 0.1, "contributor": "{owner}"}}"#,
+                    row_hash(i)
+                )
+            })
+            .collect();
+        let values = format!(
+            r#"{{"schema": "dshap.values/1", "rows": [{}], "metadata": {{}}}}"#,
+            values_rows.join(", ")
+        );
+        let manifest_rows: Vec<String> = owners
+            .iter()
+            .enumerate()
+            .map(|(i, owner)| {
+                format!(
+                    r#"{{"row_id": "row-{i:06}", "row_sha256": "{}", "contributor": "{owner}"}}"#,
+                    row_hash(i)
+                )
+            })
+            .collect();
+        let manifest = format!(
+            r#"{{
+                "schema": "dshap.manifest/1",
+                "data": {{"merkle_root": "{}", "row_count": 4}},
+                "policy": "shift",
+                "totals": {{"phi_sum": 4.0, "value_destroyed": 0.0, "payout_bps": 10000}},
+                "rows": [{}],
+                "payees": [
+                    {{"contributor": "{}", "payout_bps": 6000, "rows": 2}},
+                    {{"contributor": "{}", "payout_bps": 3000, "rows": 1}},
+                    {{"contributor": "{}", "payout_bps": 1000, "rows": 1}}
+                ]
+            }}"#,
+            "00".repeat(32),
+            manifest_rows.join(", "),
+            addr("11"),
+            addr("22"),
+            addr("33"),
+        );
+        (values, manifest)
+    }
+
+    fn plan_for(values: &Path, manifest: &Path) -> Result<EscrowPlan> {
+        build_escrow_plan(
+            values,
+            manifest,
+            "dataset-1",
+            &addr("ab"),
+            1_000_000_000_000_000_000u128,
+            &addr("ab"),
+            2_000_000_000,
+            3 * 24 * 60 * 60,
+            &addr("cd"),
+        )
     }
 
     #[test]
-    fn build_escrow_plan_from_values() {
-        let dir = std::env::current_dir().unwrap();
-        let tmp_path = dir.join(format!("tmp_test_bridge_{}", std::process::id()));
-        std::fs::create_dir_all(&tmp_path).unwrap();
-
-        // Create a minimal values.json.
-        let row_hash_1 = "11".repeat(32);
-        let row_hash_2 = "22".repeat(32);
-        let row_hash_3 = "33".repeat(32);
-        let values_json = format!(
-            r#"{{
-            "schema": "dshap.values/1",
-            "rows": [
-                {{"row_id": "row-000000", "row_sha256": "{}", "phi": 0.5, "stderr": 0.01, "contributor": "0x{}"}},
-                {{"row_id": "row-000001", "row_sha256": "{}", "phi": 1.5, "stderr": 0.01, "contributor": "0x{}"}},
-                {{"row_id": "row-000002", "row_sha256": "{}", "phi": 0.0, "stderr": 0.01, "contributor": "0x{}"}}
-            ],
-            "metadata": {{}}
-        }}"#,
-            row_hash_1,
-            "11".repeat(20),
-            row_hash_2,
-            "22".repeat(20),
-            row_hash_3,
-            "33".repeat(20)
-        );
-        let values_path = tmp_path.join("values.json");
-        std::fs::write(&values_path, values_json).unwrap();
-
-        // Create a minimal manifest.json.
-        let root_hash = "00".repeat(32);
-        let manifest_json = format!(
-            r#"{{
-            "schema": "dshap.manifest/1",
-            "data": {{"merkle_root": "{}", "row_count": 3}},
-            "policy": "shift",
-            "totals": {{"phi_sum": 2.0, "value_destroyed": 0.0, "payout_bps": 10000}}
-        }}"#,
-            root_hash
-        );
-        let manifest_path = tmp_path.join("manifest.json");
-        std::fs::write(&manifest_path, manifest_json).unwrap();
-
-        let plan = build_escrow_plan(
-            &values_path,
-            &manifest_path,
-            "dataset-1",
-            &("0x".to_owned() + &"ab".repeat(20)), // token
-            1_000_000_000_000_000_000u128,        // total_pool
-            &("0x".to_owned() + &"ab".repeat(20)), // registry
-            2_000_000_000,                          // expiry_timestamp
-            3 * 24 * 60 * 60,                       // grace_period (3 days)
-            &("0x".to_owned() + &"cd".repeat(20)),  // depositor
-        )
-        .unwrap();
+    fn escrow_plan_pays_the_committed_split_and_every_proof_verifies() {
+        let (values, manifest) = four_row_fixture();
+        let (dir, values_path, manifest_path) = write_fixture("split", &values, &manifest);
+        let plan = plan_for(&values_path, &manifest_path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
 
         assert_eq!(plan.total_shapley_bps, 10_000);
-        assert_eq!(plan.merkle_root.to_hex().len(), 64);
-        assert_eq!(plan.dataset_id.len(), 64);
-        assert!(!plan.entries.is_empty());
-        // Verify each entry's proof would verify (structural check).
-        for entry in &plan.entries {
-            assert_eq!(entry.leaf_hash.len(), 64);
-            assert!(!entry.proof.is_empty() || plan.entries.len() == 1);
-        }
+        assert_eq!(plan.entries.len(), 3, "one leaf per payee, not per row");
 
-        let _ = std::fs::remove_dir_all(&tmp_path);
+        let expected = [(addr("11"), 6000u128, 2usize), (addr("22"), 3000, 1), (addr("33"), 1000, 1)];
+        for (entry, (owner, bps, rows)) in plan.entries.iter().zip(expected) {
+            assert_eq!(entry.contributor, owner);
+            assert_eq!(entry.shapley_bps, bps);
+            assert_eq!(entry.row_sha256s.len(), rows);
+        }
+        assert_eq!(plan.entries[0].row_sha256s, vec![row_hash(0), row_hash(1)]);
+
+        let root = *plan.merkle_root.as_bytes();
+        for entry in &plan.entries {
+            let account = parse_eth_address_20(&entry.contributor).unwrap();
+            let leaf = compute_oz_leaf_hash(entry.index as usize, account, entry.shapley_bps as u16);
+            assert_eq!(hex32(&entry.leaf_hash), leaf);
+            let siblings: Vec<[u8; 32]> = entry.proof.iter().map(|s| hex32(&s.hash)).collect();
+            assert!(
+                fold_sorted_pairs(leaf, &siblings) == root,
+                "proof for payee index {} must verify against the plan root",
+                entry.index
+            );
+        }
     }
 
+    #[test]
+    fn escrow_plan_refuses_a_manifest_without_a_payee_split() {
+        let (values, manifest) = four_row_fixture();
+        let manifest = manifest.replace(r#""payees""#, r#""legacy_payees""#);
+        let (dir, values_path, manifest_path) = write_fixture("no-payees", &values, &manifest);
+        let err = plan_for(&values_path, &manifest_path).unwrap_err().to_string();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(err.contains("no payees block"), "{err}");
+    }
+
+    #[test]
+    fn escrow_plan_refuses_payees_that_do_not_sum_to_10000() {
+        let (values, manifest) = four_row_fixture();
+        // Anchored on the payee's closing brace: `"payout_bps": 1000` is a prefix of the
+        // totals' `"payout_bps": 10000`, so an unanchored replace would corrupt both.
+        let manifest = manifest.replace(
+            r#""payout_bps": 1000, "rows": 1}"#,
+            r#""payout_bps": 900, "rows": 1}"#,
+        );
+        let (dir, values_path, manifest_path) = write_fixture("bad-sum", &values, &manifest);
+        let err = plan_for(&values_path, &manifest_path).unwrap_err().to_string();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(err.contains("not 10000"), "{err}");
+    }
+
+    #[test]
+    fn escrow_plan_refuses_values_that_are_not_the_manifest_table() {
+        let (values, manifest) = four_row_fixture();
+        let values = values.replace("row-000003", "row-000099");
+        let (dir, values_path, manifest_path) = write_fixture("wrong-row", &values, &manifest);
+        let err = plan_for(&values_path, &manifest_path).unwrap_err().to_string();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(err.contains("not in the manifest"), "{err}");
+    }
+
+    #[test]
+    fn escrow_plan_refuses_a_contributor_that_differs_from_the_manifest() {
+        let (values, manifest) = four_row_fixture();
+        // Row 2 is the only row owned by B (0x22..); point it at C (0x33..) in values only.
+        let values = values.replace(&addr("22"), &addr("33"));
+        let (dir, values_path, manifest_path) = write_fixture("wrong-owner", &values, &manifest);
+        let err = plan_for(&values_path, &manifest_path).unwrap_err().to_string();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(err.contains("contributor differs"), "{err}");
+    }
+
+    #[test]
+    fn escrow_plan_refuses_unsorted_payees() {
+        let (values, manifest) = four_row_fixture();
+        let manifest = manifest.replace(
+            &format!(r#"{{"contributor": "{}", "payout_bps": 3000, "rows": 1}}"#, addr("22")),
+            &format!(r#"{{"contributor": "{}", "payout_bps": 3000, "rows": 1}}"#, addr("44")),
+        );
+        let (dir, values_path, manifest_path) = write_fixture("unsorted", &values, &manifest);
+        let err = plan_for(&values_path, &manifest_path).unwrap_err().to_string();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(err.contains("sorted") || err.contains("contributors"), "{err}");
+    }
+
+    #[test]
     #[test]
     fn test_oz_merkle_leaf_encoding() {
         // Cross-language pin: these hashes were computed on-chain by Solidity
