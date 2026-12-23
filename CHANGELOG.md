@@ -95,11 +95,11 @@ ABIs**.
 - `DatasetRegistry`: bond refunds and forfeits are credited, not pushed. A
   reverting receiver can no longer block a lifecycle transition. Withdrawal is a
   separate call.
-- `zk/shapley_derivation`: `proof_len` bound fix. The circuit still does not
+- `zk/shapley_derivation` (now `research/shapley_derivation`): `proof_len` bound fix. The circuit still does not
   compile. See `docs/SECURITY.md` §10.
 
 ### Known gaps (v0.4.0)
-- `zk/shapley_derivation` does not compile under noir_wasm 1.0.0. No contract uses it.
+- `research/shapley_derivation` (moved from `zk/`) does not compile under noir_wasm 1.0.0. No contract uses it.
 - The anonymous-claim circuit (`zk/src`) compiles under noir_wasm 1.0.0. CI has no
   `nargo` compile gate.
 - `dshap manifest verify` re-executes only kNN manifests, and only when given

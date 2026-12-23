@@ -322,7 +322,7 @@ for the payout tree itself but means the proof does not bind the funding.
 Adding `address(this)`/`totalBudget` to the public inputs is the fix, and it
 requires a circuit change.
 
-The Noir circuit is implemented at `zk/shapley_derivation/src/main.nr` with a
+The Noir circuit is implemented at `research/shapley_derivation/src/main.nr` with a
 Rust witness generator in `crates/dshap-core/src/zk.rs` (BN254 Poseidon hash,
 OpenZeppelin sorted-pair Merkle verification, integer backward recurrence). It
 proves that `payoutRoot` was correctly derived from `datasetRoot` via the
@@ -350,7 +350,7 @@ primitive remain cleanly decoupled.
 **Trust boundary:** the verifier is trusted — a malicious verifier that always
 returns `true` reduces `ZkVerifiableDataEscrow` to the parent escrow. No witness
 generator or live `UltraVerifier.sol` is wired end-to-end yet; the Noir circuit
-in `zk/shapley_derivation/` defines the circuit structure for the derivation
+in `research/shapley_derivation/` defines the circuit structure for the derivation
 proof, and `crates/dshap-core/src/zk.rs` provides the Rust-side witness
 generator. Wiring a live verifier requires Noir compilation and deployment, and
 is planned for a future release.

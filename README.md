@@ -354,7 +354,7 @@ python scripts/gen_poseidon_solidity.py --check   # measured gas baselines, neve
   [`SECURITY.md`](SECURITY.md) for the threat model and reporting process.
 * **Trusted verifier.** `ZkVerifiableDataEscrow` trusts its `IUltraVerifier`; a
   verifier that always returns `true` reduces the contract to the parent escrow.
-  The derivation circuit at `zk/shapley_derivation/src/main.nr` does not compile
+  The derivation circuit at `research/shapley_derivation/src/main.nr` does not compile
   and no contract uses it (see [`docs/SECURITY.md`](docs/SECURITY.md) §10). The
   anonymous-claim circuit is `zk/src`.
 * **Sybil resistance is geometric.** First-seen deduplication compares $L_2$
