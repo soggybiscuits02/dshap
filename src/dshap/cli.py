@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import sys
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
@@ -45,6 +47,7 @@ from dshap.prune import (
 )
 from dshap.results import ValuesTable, read_values, write_values
 from dshap.tmc import tmc_shapley
+from dshap.verify import verify_knn_files
 
 
 def _add_common(parser: argparse.ArgumentParser, *, tabular: bool) -> None:
@@ -158,8 +161,29 @@ def _build_parser() -> argparse.ArgumentParser:
     build.add_argument("--values", type=Path, required=True)
     build.add_argument("--out", type=Path, required=True)
     build.add_argument("--policy", choices=("shift", "clamp"), default=None)
-    verify = manifest_commands.add_parser("verify", help="verify a manifest offline")
+    build.add_argument(
+        "--contributors",
+        type=Path,
+        default=None,
+        help="CSV with columns row_id,contributor; adds the payee split used by escrow",
+    )
+    verify = manifest_commands.add_parser(
+        "verify",
+        help="check a manifest; add --embeddings/--labels to re-execute from raw files",
+    )
     verify.add_argument("--manifest", type=Path, required=True)
+    verify.add_argument(
+        "--embeddings",
+        type=Path,
+        default=None,
+        help="raw .npy embedding file the kNN manifest was built from (enables re-execution)",
+    )
+    verify.add_argument(
+        "--labels",
+        type=Path,
+        default=None,
+        help="raw .npy label file for --embeddings (required with it)",
+    )
     proof = manifest_commands.add_parser("proof", help="emit an inclusion proof")
     proof.add_argument("--manifest", type=Path, required=True)
     proof.add_argument("--row", required=True, help="row_id")
@@ -232,7 +256,9 @@ def _run_demo(n: int, permutations: int, seed: int) -> int:
 
 
 def _value_spec(args: argparse.Namespace) -> JobSpec:
-    features = tuple(part.strip() for part in args.features.split(",")) if args.features else None
+    # `--features` exists only on the tabular estimators; the knn subparser has no such flag.
+    raw_features: str | None = getattr(args, "features", None)
+    features = tuple(part.strip() for part in raw_features.split(",")) if raw_features else None
     payload: dict[str, object] = {
         "estimator": args.estimator,
         "data": str(args.data),
@@ -308,9 +334,34 @@ def _run_value(args: argparse.Namespace, home: Path) -> int:
     return 0
 
 
+def _read_contributors(path: Path, row_ids: Sequence[str]) -> tuple[str, ...]:
+    """Map each row id to its payee address; every row must be assigned exactly once."""
+    with path.open(newline="", encoding="utf-8") as handle:
+        reader = csv.DictReader(handle)
+        if reader.fieldnames is None or not {"row_id", "contributor"} <= set(reader.fieldnames):
+            raise SystemExit(f"{path}: needs columns row_id,contributor")
+        mapping: dict[str, str] = {}
+        for record in reader:
+            row_id = (record["row_id"] or "").strip()
+            if row_id in mapping:
+                raise SystemExit(f"{path}: row {row_id} listed twice")
+            mapping[row_id] = (record["contributor"] or "").strip()
+    unknown = sorted(set(mapping) - set(row_ids))
+    if unknown:
+        raise SystemExit(f"{path}: {len(unknown)} row(s) not in the values file, e.g. {unknown[0]}")
+    missing = [row_id for row_id in row_ids if row_id not in mapping]
+    if missing:
+        raise SystemExit(f"{path}: no contributor for {len(missing)} row(s), e.g. {missing[0]}")
+    return tuple(mapping[row_id] for row_id in row_ids)
+
+
 def _run_manifest(args: argparse.Namespace) -> int:
     if args.manifest_command == "build":
         table = read_values(args.values)
+        if args.contributors is not None:
+            table = replace(
+                table, contributors=_read_contributors(args.contributors, table.row_ids)
+            )
         policy = cast(PayoutPolicy, args.policy or "shift")
         manifest = build_manifest(table, policy=policy)
         verification = verify_manifest(manifest)
@@ -323,10 +374,22 @@ def _run_manifest(args: argparse.Namespace) -> int:
 
     manifest = load_manifest(args.manifest)
     if args.manifest_command == "verify":
-        verification = verify_manifest(manifest)
-        print(f"OK: {verification.n_rows} rows")
-        print(f"merkle root      : {verification.merkle_root}")
-        print(f"self SHA-256     : {verification.self_sha256}")
+        if args.embeddings is None and args.labels is None:
+            verification = verify_manifest(manifest)
+            print("checked          : internal consistency only (no raw data)")
+            print(f"OK: {verification.n_rows} rows")
+            print(f"merkle root      : {verification.merkle_root}")
+            print(f"self SHA-256     : {verification.self_sha256}")
+            return 0
+        if args.embeddings is None or args.labels is None:
+            print("error: --embeddings and --labels must be given together", file=sys.stderr)
+            return 2
+        report = verify_knn_files(manifest, args.embeddings, args.labels)
+        print("checked          : internal consistency + independent re-execution from raw files")
+        print(f"OK: {report.n_rows} rows re-executed")
+        print(f"max |dphi|       : {report.max_abs_phi_error:.3e}")
+        print(f"max payout dbps  : {report.max_bps_delta}")
+        print(f"merkle root      : {report.manifest.merkle_root}")
         return 0
 
     proof = proof_for_row(manifest, args.row)

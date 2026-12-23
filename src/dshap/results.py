@@ -51,6 +51,13 @@ class ValuesTable:
     metadata: dict[str, object]
     """Engine/run/data/diagnostics blocks for the manifest builder."""
 
+    contributors: tuple[str | None, ...] | None = None
+    """Payee address per row, parallel to ``phi``, or ``None`` if not yet assigned.
+
+    When every entry is set, :func:`dshap.manifest.build_manifest` aggregates the
+    rows by address into a ``payees`` block, and the escrow builder pays that split.
+    """
+
     def __post_init__(self) -> None:
         phi = np.asarray(self.phi, dtype=np.float64)
         stderr = np.asarray(self.stderr, dtype=np.float64)
@@ -58,6 +65,8 @@ class ValuesTable:
             raise ValuesError("phi and stderr must be one-dimensional")
         if not (phi.shape[0] == stderr.shape[0] == len(self.row_ids) == len(self.row_sha256)):
             raise ValuesError("row_ids, row_sha256, phi and stderr must have equal lengths")
+        if self.contributors is not None and len(self.contributors) != len(self.row_ids):
+            raise ValuesError("contributors must have one entry per row")
         object.__setattr__(self, "phi", phi)
         object.__setattr__(self, "stderr", stderr)
 
@@ -80,20 +89,26 @@ class ValuesTable:
             phi=self.phi[positions],
             stderr=self.stderr[positions],
             metadata=dict(self.metadata),
+            contributors=(
+                None
+                if self.contributors is None
+                else tuple(self.contributors[index] for index in order)
+            ),
         )
 
     def to_dict(self) -> dict[str, object]:
         """Serialise to a JSON-compatible mapping."""
         rows: list[dict[str, object]] = []
         for index in range(self.n):
-            rows.append(
-                {
-                    "row_id": self.row_ids[index],
-                    "row_sha256": self.row_sha256[index],
-                    "phi": _json_number(float(self.phi[index])),
-                    "stderr": _json_number(float(self.stderr[index])),
-                }
-            )
+            row: dict[str, object] = {
+                "row_id": self.row_ids[index],
+                "row_sha256": self.row_sha256[index],
+                "phi": _json_number(float(self.phi[index])),
+                "stderr": _json_number(float(self.stderr[index])),
+            }
+            if self.contributors is not None and self.contributors[index] is not None:
+                row["contributor"] = self.contributors[index]
+            rows.append(row)
         return {"schema": SCHEMA, "rows": rows, "metadata": self.metadata}
 
     @classmethod
@@ -112,6 +127,7 @@ class ValuesTable:
         hashes: list[str] = []
         phi: list[float] = []
         stderr: list[float] = []
+        owners: list[str | None] = []
         for position, raw_row in enumerate(raw_rows):
             if not isinstance(raw_row, dict):
                 raise ValuesError(f"row {position} is not an object")
@@ -124,6 +140,10 @@ class ValuesTable:
                 stderr.append(float("nan") if raw_error is None else float(cast(float, raw_error)))
             except (KeyError, TypeError, ValueError) as exc:
                 raise ValuesError(f"row {position} is malformed: {exc}") from exc
+            raw_owner = row.get("contributor")
+            if raw_owner is not None and not isinstance(raw_owner, str):
+                raise ValuesError(f"row {position}: contributor must be a string or null")
+            owners.append(raw_owner)
 
         return cls(
             row_ids=tuple(row_ids),
@@ -131,6 +151,7 @@ class ValuesTable:
             phi=np.asarray(phi, dtype=np.float64),
             stderr=np.asarray(stderr, dtype=np.float64),
             metadata=dict(metadata),
+            contributors=None if all(owner is None for owner in owners) else tuple(owners),
         )
 
 
