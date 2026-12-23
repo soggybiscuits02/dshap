@@ -126,10 +126,36 @@ jobs:
         working-directory: ./contracts
         run: forge test -vvv --fuzz-runs 10000
 
+  # Compiles and tests the active anonymous-claim circuit (zk/src) with the pinned
+  # Noir release. The derivation sketch in research/ is deliberately not built.
+  # The toolchain comes from the release asset, not a source build.
+  noir-anonymous-claim:
+    name: Noir anonymous-claim circuit (nargo 1.0.0)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install nargo 1.0.0
+        run: |
+          mkdir -p "$HOME/.nargo/bin"
+          curl -fsSL -o /tmp/noir.tgz \
+            https://github.com/noir-lang/noir/releases/download/v1.0.0/noir-x86_64-unknown-linux-gnu.tar.gz
+          tar -xzf /tmp/noir.tgz -C "$HOME/.nargo/bin"
+          echo "$HOME/.nargo/bin" >> "$GITHUB_PATH"
+      - name: Show toolchain
+        run: nargo --version
+      # Pulls the poseidon dependency from GitHub (tag v0.4.0, see zk/Nargo.toml).
+      - name: Compile circuit
+        working-directory: ./zk
+        run: nargo compile
+      - name: Run circuit tests
+        working-directory: ./zk
+        run: nargo test
+
   build-release-wheels:
     name: Build Wheels (${{ matrix.os }})
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [rust-core-and-invariants, python-quality, python-engine, solidity-foundry-invariants]
+    needs: [rust-core-and-invariants, python-quality, python-engine, solidity-foundry-invariants, noir-anonymous-claim]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
