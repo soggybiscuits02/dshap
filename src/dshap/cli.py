@@ -377,6 +377,9 @@ def _run_manifest(args: argparse.Namespace) -> int:
         if args.embeddings is None and args.labels is None:
             verification = verify_manifest(manifest)
             print("checked          : internal consistency only (no raw data)")
+            print("note             : this is a structural check. A forged phi with recomputed")
+            print("                   hashes passes it. Pass --embeddings and --labels to")
+            print("                   re-execute the kNN valuation from the raw files.")
             print(f"OK: {verification.n_rows} rows")
             print(f"merkle root      : {verification.merkle_root}")
             print(f"self SHA-256     : {verification.self_sha256}")
