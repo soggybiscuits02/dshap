@@ -37,8 +37,7 @@ re-deriving every published leaf.
   session). Under 0.33 and 0.39 it does not compile: `poseidon` v0.4.0 needs
   compiler 0.34 or later, and 0.39 fails to parse parts of it.
 - CI job `noir-anonymous-claim` runs `nargo compile` and `nargo test` with Noir
-  1.0.0. It is new and has not yet produced a green run (see `docs/SECURITY.md`
-  §10).
+  1.0.0. Passed in CI run 51380326266 (head b508e86). See `docs/SECURITY.md` §10.
 - **Not done:** `nargo prove` against a real claim, verification-key generation,
   UltraHonk/Groth16 verifier wiring into `ZkVerifiableDataEscrow`, and any audit.
   Do not deploy with real value.

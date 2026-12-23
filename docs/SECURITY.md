@@ -139,8 +139,8 @@ Verification status, anonymous claim circuit (`zk/src`):
   parts of it.
 - CI job `noir-anonymous-claim` runs `nargo compile` and `nargo test` (which runs
   `test_claim_flow_happy_path`) with the pinned Noir 1.0.0 release asset. The job
-  was added with the research move and has **not yet produced a green run**. Treat
-  the circuit as unverified under `nargo` until it does.
+  passed in CI run 51380326266 (head b508e86): `nargo compile` and `nargo test`
+  both succeeded with Noir 1.0.0.
 - No proof has been generated against this circuit. It has not been audited. Do
   not deploy with real value.
 
