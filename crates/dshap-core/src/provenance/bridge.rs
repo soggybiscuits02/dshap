@@ -384,7 +384,8 @@ fn check_payees(payees: &[ManifestPayee]) -> Result<()> {
     let mut previous: Option<[u8; 20]> = None;
     for payee in payees {
         let account = parse_eth_address_20(&payee.contributor)?;
-        if payee.contributor != format!("0x{}", hex::encode(account)) {
+        let canonical = format!("0x{}", hex::encode(account));
+        if payee.contributor != canonical {
             return Err(invalid(format!(
                 "payee address {} must be lowercase 0x-prefixed hex",
                 payee.contributor
@@ -437,13 +438,15 @@ fn check_rows_match(
                 row.row_id
             )));
         }
-        if let (Some(claimed), Some(owner)) = (&row.contributor, &committed.contributor) {
-            if !claimed.eq_ignore_ascii_case(owner) {
-                return Err(invalid(format!(
-                    "row {}: contributor differs from the manifest",
-                    row.row_id
-                )));
-            }
+        let owner_matches = match (&row.contributor, &committed.contributor) {
+            (Some(claimed), Some(owner)) => claimed.eq_ignore_ascii_case(owner),
+            _ => true,
+        };
+        if !owner_matches {
+            return Err(invalid(format!(
+                "row {}: contributor differs from the manifest",
+                row.row_id
+            )));
         }
     }
     if counts.len() != payees.len() {
