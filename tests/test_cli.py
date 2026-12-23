@@ -189,3 +189,93 @@ def test_prune_writes_a_filtered_dataset_and_report(make_csv, tmp_path, capsys):
     )
     assert code == 1
     assert "only valid" in capsys.readouterr().err
+
+
+def _knn_manifest(tmp_path):
+    import numpy as np
+
+    rng = np.random.default_rng(11)
+    vectors = rng.normal(size=(30, 3))
+    labels = (vectors[:, 0] > 0).astype(np.int64)
+    vec_path, lab_path = tmp_path / "vectors.npy", tmp_path / "labels.npy"
+    np.save(vec_path, vectors)
+    np.save(lab_path, labels)
+    manifest_path = tmp_path / "manifest.json"
+    code = main(
+        [
+            "--home",
+            str(tmp_path / "state"),
+            "value",
+            "knn",
+            "--data",
+            str(vec_path),
+            "--labels",
+            str(lab_path),
+            "--k",
+            "3",
+            "--manifest",
+            str(manifest_path),
+        ]
+    )
+    assert code == 0
+    return manifest_path, vec_path, lab_path
+
+
+def test_manifest_verify_reexecutes_knn_from_raw_files(tmp_path, capsys):
+    manifest_path, vec_path, lab_path = _knn_manifest(tmp_path)
+    capsys.readouterr()
+    code = main(
+        [
+            "manifest",
+            "verify",
+            "--manifest",
+            str(manifest_path),
+            "--embeddings",
+            str(vec_path),
+            "--labels",
+            str(lab_path),
+        ]
+    )
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "re-execution" in out
+    assert "re-executed" in out
+
+
+def test_manifest_verify_rejects_altered_raw_bytes(tmp_path, capsys):
+    import numpy as np
+
+    manifest_path, vec_path, lab_path = _knn_manifest(tmp_path)
+    data = np.load(vec_path)
+    data[0, 0] += 1.0
+    np.save(vec_path, data)
+    capsys.readouterr()
+    code = main(
+        [
+            "manifest",
+            "verify",
+            "--manifest",
+            str(manifest_path),
+            "--embeddings",
+            str(vec_path),
+            "--labels",
+            str(lab_path),
+        ]
+    )
+    assert code != 0
+
+
+def test_manifest_verify_requires_both_raw_files(tmp_path, capsys):
+    manifest_path, vec_path, _ = _knn_manifest(tmp_path)
+    capsys.readouterr()
+    code = main(
+        [
+            "manifest",
+            "verify",
+            "--manifest",
+            str(manifest_path),
+            "--embeddings",
+            str(vec_path),
+        ]
+    )
+    assert code != 0

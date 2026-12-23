@@ -1,9 +1,11 @@
 name: dshap Production CI & Release
 
 on:
+  # No `tags` trigger here: a tag push runs this matrix only through publish.yml's
+  # `ci` job (workflow_call). Triggering on both would run build-release-wheels,
+  # and its release upload, twice for the same tag.
   push:
     branches: [main]
-    tags: ["v*"]
   pull_request:
     branches: [main]
   # Manual only: runs the real-data KNN benchmark job below. Other jobs also
@@ -71,7 +73,10 @@ jobs:
       # VIRTUAL_ENV), so `uv venv` here fails with "a virtual environment already
       # exists". Install into the venv the action made.
       - name: Install lint and type tools
-        run: uv pip install ruff mypy numpy fastapi pydantic python-multipart
+        # Pinned to the uv.lock versions. Unpinned, the job picked up mypy 2.5.0,
+        # which reports two spurious no-any-return errors in knn/exact.py that
+        # 2.4.1 (the locked version) does not. Keep these in step with uv.lock.
+        run: uv pip install ruff==0.17.6 mypy==2.4.1 numpy==2.4.6 fastapi==0.165.0 pydantic==2.14.4 python-multipart==0.0.34
       - name: Ruff (lint)
         run: uv run --no-sync ruff check .
       - name: Mypy (strict)
@@ -121,10 +126,36 @@ jobs:
         working-directory: ./contracts
         run: forge test -vvv --fuzz-runs 10000
 
+  # Compiles and tests the active anonymous-claim circuit (zk/src) with the pinned
+  # Noir release. The derivation sketch in research/ is deliberately not built.
+  # The toolchain comes from the release asset, not a source build.
+  noir-anonymous-claim:
+    name: Noir anonymous-claim circuit (nargo 1.0.0)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install nargo 1.0.0
+        run: |
+          mkdir -p "$HOME/.nargo/bin"
+          curl -fsSL -o /tmp/noir.tgz \
+            https://github.com/noir-lang/noir/releases/download/v1.0.0/noir-x86_64-unknown-linux-gnu.tar.gz
+          tar -xzf /tmp/noir.tgz -C "$HOME/.nargo/bin"
+          echo "$HOME/.nargo/bin" >> "$GITHUB_PATH"
+      - name: Show toolchain
+        run: nargo --version
+      # Pulls the poseidon dependency from GitHub (tag v0.4.0, see zk/Nargo.toml).
+      - name: Compile circuit
+        working-directory: ./zk
+        run: nargo compile
+      - name: Run circuit tests
+        working-directory: ./zk
+        run: nargo test
+
   build-release-wheels:
     name: Build Wheels (${{ matrix.os }})
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [rust-core-and-invariants, python-quality, python-engine, solidity-foundry-invariants]
+    needs: [rust-core-and-invariants, python-quality, python-engine, solidity-foundry-invariants, noir-anonymous-claim]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false

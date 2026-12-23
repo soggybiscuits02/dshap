@@ -39,7 +39,8 @@ jobs:
           uv run --no-sync pytest --cov=dshap
 
   # Gate 1: the full CI matrix (Rust, Stylus, Foundry, Python lint/engine,
-  # wheels) on this exact tag. A publish that skips any of these would ship
+  # wheels) on this exact tag. ci.yml has no tag trigger of its own, so the wheel
+  # upload in it runs once, here. A publish that skips any of these would ship
   # code whose other components were never tested. The called workflow needs
   # `contents: write` only because ci.yml declares it at the top level.
   ci:
@@ -47,9 +48,31 @@ jobs:
     uses: ./.github/workflows/ci.yml
     permissions:
       contents: write
+  # Windows wheel for dshap-python. Built on the tag, uploaded as an artifact, and
+  # merged into the publish job's dist/. macOS is not built: the macos-14 runner is
+  # not available to this repository (see ci.yml).
+  build-windows-wheel:
+    name: Build Windows abi3 wheel (dshap-python)
+    needs: [verify]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build PyO3 abi3 wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          args: --release --out dist --manifest-path crates/dshap-python/Cargo.toml
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows
+          path: dist/*.whl
+          if-no-files-found: error
+
   publish:
     name: Publish sdist + wheels to PyPI
-    needs: [ci, verify]
+    needs: [ci, verify, build-windows-wheel]
     runs-on: ubuntu-latest
     environment: pypi
     steps:
@@ -61,9 +84,13 @@ jobs:
         run: pipx run build --sdist
       # `abi3-py311` in crates/dshap-python/Cargo.toml, so this produces a
       # single `cp311-abi3` wheel valid for CPython 3.11+.
-      - name: Build PyO3 abi3 wheel (dshap-python)
+      - name: Build PyO3 abi3 wheel (dshap-python, Linux)
         uses: PyO3/maturin-action@v1
         with:
           args: --release --out dist --manifest-path crates/dshap-python/Cargo.toml
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-windows
+          path: dist
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1

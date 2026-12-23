@@ -145,17 +145,17 @@ missing.
 
 | Suite | Command | Result |
 | :--- | :--- | :--- |
-| Python engine | `pytest` | **264 tests**, all passing in CI¹ — **78.9%** branch coverage (gate 75%) |
+| Python engine | `pytest` | **329 tests** collected; 317 pass and 12 skip without the compiled extension¹ |
 | Lint | `ruff check .` | clean |
-| Types | `mypy` (strict) | clean, 28 modules |
+| Types | `mypy` (strict) | clean, 29 source files |
 | Rust core | `cargo test --all --release` | 72 `#[test]` functions: efficiency conservation, thread-invariance, RFC 6962 + OpenZeppelin byte vectors |
 | Stylus WASM | `cargo test -p dshap-stylus` | 45 `#[test]` functions: BN254/Poseidon parity, Merkle verification, ABI narrowing |
 | Solidity | `forge test --fuzz-runs 10000` | 97 test functions: stateful invariants, reentrancy, double-claim, fee-on-transfer tokens, bonded-challenge lifecycle |
 
-¹ A source checkout that has not run `maturin develop` collects the same 264
-tests and skips 12: seven cross-backend parity tests and five that drive the
-Bittensor hook through the compiled kernel. CI builds the wheel first, so
-nothing is skipped there.
+¹ Counts come from `pytest` on the locked environment (`uv sync --frozen`) before
+the compiled extension is built. The 12 skips are seven cross-backend parity tests
+and five that drive the Bittensor hook through the compiled kernel. CI builds the
+wheel before pytest, so nothing is skipped there. Coverage is measured in CI only.
 
 The full protocol runs in one command, including the Rust and Solidity suites:
 
@@ -354,7 +354,7 @@ python scripts/gen_poseidon_solidity.py --check   # measured gas baselines, neve
   [`SECURITY.md`](SECURITY.md) for the threat model and reporting process.
 * **Trusted verifier.** `ZkVerifiableDataEscrow` trusts its `IUltraVerifier`; a
   verifier that always returns `true` reduces the contract to the parent escrow.
-  The derivation circuit at `zk/shapley_derivation/src/main.nr` does not compile
+  The derivation circuit at `research/shapley_derivation/src/main.nr` does not compile
   and no contract uses it (see [`docs/SECURITY.md`](docs/SECURITY.md) §10). The
   anonymous-claim circuit is `zk/src`.
 * **Sybil resistance is geometric.** First-seen deduplication compares $L_2$

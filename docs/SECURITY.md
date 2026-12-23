@@ -116,7 +116,7 @@ over the filtered `values.json` rather than treating the report as a signature.
 ## 10. ZK claim circuit (Noir)
 
 `zk/src/main.nr` is the anonymous-claim circuit. The separate
-`zk/shapley_derivation/` circuit is **not** a working component; see the status
+`research/shapley_derivation/` circuit is **not** a working component; see the status
 below. What the anonymous-claim circuit proves, exactly:
 
 - **Leaf commitment**: `Poseidon(secret, dataset_id, shapley_bps, recipient)` is
@@ -134,15 +134,17 @@ below. What the anonymous-claim circuit proves, exactly:
 Verification status, anonymous claim circuit (`zk/src`):
 
 - Compiles under `@noir-lang/noir_wasm` 1.0.0 with `poseidon` v0.4.0 (checked in
-  this session). `nargo` itself is not run in CI, so there is no CI compile gate.
-  It does not compile under noir_wasm 0.33 or 0.39: `poseidon` v0.4.0 needs a
-  compiler at or above 0.34, and 0.39 fails to parse parts of it.
-- `nargo test` runs `test_claim_flow_happy_path`. This was not re-run in the
-  session that recorded this status.
+  an earlier session). It does not compile under noir_wasm 0.33 or 0.39:
+  `poseidon` v0.4.0 needs a compiler at or above 0.34, and 0.39 fails to parse
+  parts of it.
+- CI job `noir-anonymous-claim` runs `nargo compile` and `nargo test` (which runs
+  `test_claim_flow_happy_path`) with the pinned Noir 1.0.0 release asset. The job
+  passed in CI run 51380326266 (head b508e86): `nargo compile` and `nargo test`
+  both succeeded with Noir 1.0.0.
 - No proof has been generated against this circuit. It has not been audited. Do
   not deploy with real value.
 
-Verification status, derivation circuit (`zk/shapley_derivation`): **does not
+Verification status, derivation circuit (`research/shapley_derivation`): **does not
 compile.** Under noir_wasm 1.0.0 it fails on an undefined `keccak256`, an
 undefined `MAX_PROOF_DEPTH`, Field-typed comparisons, and duplicate definitions.
 Its header states an RFC 6962 dataset root, but the code computes SHA-256 over

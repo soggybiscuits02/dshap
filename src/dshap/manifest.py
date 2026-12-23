@@ -309,6 +309,11 @@ def build_manifest(
     weights = transform_values(ordered.phi, policy)
     bps = apportion_bps(weights, ordered.row_ids)
     owners: list[str] | None = None
+    if contributors is None and table.contributors is not None:
+        if any(owner is None for owner in table.contributors):
+            raise ManifestError("some rows have no contributor address; assign all or none")
+        assigned = [owner for owner in table.contributors if owner is not None]
+        contributors = dict(zip(table.row_ids, assigned, strict=True))
     if contributors is not None:
         owners = _owners_for(ordered.row_ids, contributors)
 
