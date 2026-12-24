@@ -38,7 +38,7 @@ jobs:
         run: |
           cat /tmp/clippy.status || true
           for f in /tmp/clippy.log /tmp/test.log; do
-            echo "== $f"; [ -f $f ] && grep -E "^(error|warning: unused|test .*FAILED|failures:|thread .*panicked)|-->|panicked at|left:|right:|FAILED" $f | head -40 | tr -d '%' | while IFS= read -r l; do echo "::error::$l"; done
+            echo "== $f"; [ -f $f ] && sed -E 's/\x1b\[[0-9;]*[a-zA-Z]//g' $f | grep -B4 -A2 -E "error|panicked|FAILED|-->" | head -60 | tr -d '%' | while IFS= read -r l; do echo "::error::$l"; done
           done
           [ -f /tmp/test.log ] && tail -5 /tmp/test.log | tr -d '%' | while IFS= read -r l; do echo "::error::TAIL $l"; done
           exit 1
