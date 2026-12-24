@@ -64,8 +64,11 @@ def _add_common(parser: argparse.ArgumentParser, *, tabular: bool) -> None:
     parser.add_argument(
         "--policy",
         choices=("shift", "clamp"),
-        default="shift",
-        help="how negative values are converted to payout weights (default: shift)",
+        default="clamp",
+        help=(
+            "how negative values become payout weights (default: clamp). clamp pays only "
+            "positive contributions; shift also pays negative ones, see docs/SECURITY.md"
+        ),
     )
     if tabular:
         parser.add_argument("--label-column", required=True, help="target column name")
@@ -134,6 +137,21 @@ def _build_parser() -> argparse.ArgumentParser:
 
     knn = estimators.add_parser("knn", help="exact KNN-Shapley over embeddings")
     _add_common(knn, tabular=False)
+    knn.add_argument(
+        "--precision",
+        choices=("float32", "float64"),
+        default="float32",
+        help=(
+            "similarity dtype (default: float32). Inputs are centred first, which keeps "
+            "float32 close to float64 on offset data; float64 is the reference"
+        ),
+    )
+    knn.add_argument(
+        "--sybil-epsilon",
+        type=float,
+        default=None,
+        help="first-seen dedup radius; 0 removes exact duplicates only (default: off)",
+    )
 
     tmc = estimators.add_parser("tmc", help="truncated Monte Carlo over a tabular model")
     _add_common(tmc, tabular=True)
@@ -274,6 +292,8 @@ def _value_spec(args: argparse.Namespace) -> JobSpec:
                 "max_queries": args.max_queries,
                 "query_batch_size": args.query_batch_size,
                 "backend": args.backend,
+                "precision": args.precision,
+                "sybil_epsilon": args.sybil_epsilon,
             }
         )
     else:
@@ -362,7 +382,7 @@ def _run_manifest(args: argparse.Namespace) -> int:
             table = replace(
                 table, contributors=_read_contributors(args.contributors, table.row_ids)
             )
-        policy = cast(PayoutPolicy, args.policy or "shift")
+        policy = cast(PayoutPolicy, args.policy or "clamp")
         manifest = build_manifest(table, policy=policy)
         verification = verify_manifest(manifest)
         write_manifest(args.out, manifest)

@@ -122,8 +122,15 @@ only under `--data-root` and writes only under `DSHAP_HOME`.
 ## Numerical policy
 
 - Value accumulation, means and variances: `float64`.
-- KNN similarity ranking: `float32` by default (the ranking is decided by orders
-  of magnitude, not the eighth decimal), with `float64` available.
+- KNN similarity ranking: `float32` by default, with `float64` available
+  (`--precision`, recorded in the manifest). Inputs are centred by the float64
+  training mean before the float32 cast. Without centring, coordinates with a
+  large common offset (for example lat/lon) lost the ranking entirely: max
+  relative error 13.02 and top-20 overlap 0.0 against float64 on a synthetic
+  test. With centring, the same test gives 6.6e-6 and overlap 1.0. This applies
+  to the Python path. The Rust kernel (`crates/dshap-core/src/knn.rs`) centres
+  by the training mean in the same way before its f64 norm expansion; it still
+  quantises distances to f32 for the sort key.
 - Manifest floats use `format(x, ".17g")` and normalise negative zero, so the
   committed bytes are stable.
 - Manifest verification compares totals with `rel_tol=1e-12, abs_tol=1e-12`.

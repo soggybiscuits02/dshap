@@ -432,7 +432,7 @@ def validate_dataset_schema(
 ) -> dict[str, Any]:
     """Validate a dataset before Merkle-root creation.
 
-    Rejects datasets that would produce fake LARP valuation results:
+    Rejects datasets that would produce degenerate valuation results:
 
     * **NaNs**: any row with missing text or label.
     * **Duplicate rows**: identical (text, label) pairs appearing more than once.
@@ -515,7 +515,7 @@ def export(
 
     Before computing the Merkle root, runs :func:`validate_dataset_schema` to
     reject datasets with NaNs, duplicates, or label flips — preventing fake
-    LARP valuation results.
+    degenerate valuation results.
     """
     destination = Path(output_dir)
     destination.mkdir(parents=True, exist_ok=True)

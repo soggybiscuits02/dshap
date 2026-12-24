@@ -26,11 +26,18 @@ Each HF benchmark tier runs the complete pipeline:
 5. Optionally append near-duplicate clones and verify first-seen Sybil dedup
    zeros clones while preserving `Σ φ = ν_full`.
 
-## Hugging Face results (verified on real data)
+## Hugging Face results
+
+> **IMDB withdrawn.** The sanity run read the first 5,000 rows of `stanfordnlp/imdb`.
+> Those rows are all one class, so `ν_full = 1.0000` follows from the data order, not
+> from the method. The IMDB row, its correctness bound, and the IMDB dedup check are
+> removed. They will return only from a run on shuffled rows, with the class balance
+> reported. The `ag_news` row has not been checked for label ordering; treat it the same
+> way until it has been rerun on shuffled rows.
+
 
 | Tier | Dataset | Rows | Classes | Tier type | ν_full | φ_sum | Ingest MiB/s | Valuation s | Peak MiB |
 |---|---|---|---|---|---|---|---|---|---|
-| Sanity | stanfordnlp/imdb | 5,000 | 2 (binary) | Semantic | 1.0000 | 1.0000 | 93.4 | 0.42 | 156 |
 | Sanity | fancyzhx/ag_news | 120,000 | 4 | Semantic | 0.6959 | 0.6959 | 148.0 | 24.5 | 1,428 |
 | Throughput | HuggingFaceFW/fineweb | 200,000 | 1,000 pseudo | Systems | 0.0012* | 0.0012 | 87.1 | 46.0 | 1,423 |
 
@@ -48,23 +55,16 @@ numbers will vary by hardware — reproduce on your machine via
 
 Both semantic datasets preserve the Efficiency Axiom exactly (`Σ φ == ν_full`):
 
-- **IMDB** (binary): `ν_full = 1.0000`, `φ_sum = 1.0000` — KNN-Shapley recovers
-  full coalition utility on separable binary text.
 - **ag_news** (4-class): `ν_full = 0.6959`, `φ_sum = 0.6959` — well above the
   random-guess baseline of 0.2500, confirming real semantic geometry rather than
   coin-flip hash embeddings.
 
-### First-seen Sybil dedup (IMDB sanity tier)
+### First-seen Sybil dedup
 
-Appending exact-copy clones of the first 3 rows after the originals:
+_Withdrawn. The check ran on the IMDB sanity tier, which has the label-order problem
+described above. It will return from a shuffled-row run._
 
-| Check | Result |
-|---|---|
-| Clones all zero | `True` (max \|φ\| = 0.00e+00) |
-| Efficiency preserved | `True` (`Σ φ = ν_full = 1.0`) |
-| Sources positive | `True` (min φ = 0.0020) |
 
-Cloning yields zero net payout gain — copycats cannot farm the reward.
 
 ## Tier framing
 
