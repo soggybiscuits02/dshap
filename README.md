@@ -287,9 +287,11 @@ indistinguishable (`min(3,1)/1/3 == min(3,2)/2/3`).
 **KNN precision.** `float32` is the default for the Python path, with inputs
 centred first. On a synthetic offset-coordinate test it matches `float64` to
 6.6e-6 relative error and top-20 overlap 1.0. Use `--precision float64` as the
-reference. The Rust kernel has not been checked against the offset case; it
-packs squared distances as `f32` into its sort key, and this has not been
-verified on offset coordinates.
+reference. The Rust kernel also centres its inputs before the f64 norm
+expansion (its own offset failure was found by emulation, and a translation test
+covers it in CI). The Rust kernel still packs distances as `f32` into its sort
+key, so ties closer than one f32 ulp are broken by row index. Neither path has
+been benchmarked for accuracy at scale.
 
 `scripts/bench_vs_python.py`, same process, same data, median of several runs.
 Absolute times depend on the machine. The table is a point-in-time record: it has

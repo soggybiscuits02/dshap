@@ -128,8 +128,9 @@ only under `--data-root` and writes only under `DSHAP_HOME`.
   large common offset (for example lat/lon) lost the ranking entirely: max
   relative error 13.02 and top-20 overlap 0.0 against float64 on a synthetic
   test. With centring, the same test gives 6.6e-6 and overlap 1.0. This applies
-  to the Python path. The Rust kernel (`crates/dshap-core/src/knn.rs`) has not
-  been checked for the same failure, and it has no centring step.
+  to the Python path. The Rust kernel (`crates/dshap-core/src/knn.rs`) centres
+  by the training mean in the same way before its f64 norm expansion; it still
+  quantises distances to f32 for the sort key.
 - Manifest floats use `format(x, ".17g")` and normalise negative zero, so the
   committed bytes are stable.
 - Manifest verification compares totals with `rel_tol=1e-12, abs_tol=1e-12`.
