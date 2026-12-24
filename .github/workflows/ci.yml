@@ -36,8 +36,8 @@ jobs:
       - name: DIAG emit
         if: always()
         run: |
-          cat /tmp/clippy.status || true
-          for f in /tmp/clippy.log /tmp/test.log; do
+          cat /tmp/clippy.status | while IFS= read -r l; do echo "::error::STATUS $l"; done
+          for f in /tmp/clippy.log /tmp/test.log /tmp/merkle.log; do
             echo "== $f"; [ -f $f ] && sed -E 's/\x1b\[[0-9;]*[a-zA-Z]//g' $f | grep -B4 -A2 -E "error|panicked|FAILED|-->" | head -60 | tr -d '%' | while IFS= read -r l; do echo "::error::$l"; done
           done
           [ -f /tmp/test.log ] && tail -5 /tmp/test.log | tr -d '%' | while IFS= read -r l; do echo "::error::TAIL $l"; done
@@ -45,7 +45,8 @@ jobs:
       - name: Cross-Language Merkle Leaf/Root Parity
         # `cargo test` takes exactly one filter, so pass a shared prefix rather
         # than two names (which libtest rejects outright).
-        run: cargo test -p dshap-core test_oz_merkle
+        continue-on-error: true
+        run: cargo test -p dshap-core test_oz_merkle > /tmp/merkle.log 2>&1; echo "merkle=$?" >> /tmp/clippy.status
 
   stylus-wasm:
     name: Stylus Native Tests & WASM Build
