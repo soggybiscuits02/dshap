@@ -28,9 +28,20 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - name: Clippy Zero-Warning Audit
-        run: cargo clippy -p dshap-core -- -D warnings
+        continue-on-error: true
+        run: cargo clippy -p dshap-core -- -D warnings > /tmp/clippy.log 2>&1; echo "clippy=$?" >> /tmp/clippy.status
       - name: Run Unit, Fuzz & Numerical Invariant Suites
-        run: cargo test --all --release
+        continue-on-error: true
+        run: cargo test --all --release > /tmp/test.log 2>&1; echo "test=$?" >> /tmp/clippy.status
+      - name: DIAG emit
+        if: always()
+        run: |
+          cat /tmp/clippy.status || true
+          for f in /tmp/clippy.log /tmp/test.log; do
+            echo "== $f"; [ -f $f ] && grep -E "^(error|warning: unused|test .*FAILED|failures:|thread .*panicked)|-->|panicked at|left:|right:|FAILED" $f | head -40 | tr -d '%' | while IFS= read -r l; do echo "::error::$l"; done
+          done
+          [ -f /tmp/test.log ] && tail -5 /tmp/test.log | tr -d '%' | while IFS= read -r l; do echo "::error::TAIL $l"; done
+          exit 1
       - name: Cross-Language Merkle Leaf/Root Parity
         # `cargo test` takes exactly one filter, so pass a shared prefix rather
         # than two names (which libtest rejects outright).
