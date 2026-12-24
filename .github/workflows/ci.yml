@@ -28,27 +28,13 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - name: Clippy Zero-Warning Audit
-        continue-on-error: true
-        run: cargo clippy -p dshap-core -- -D warnings > /tmp/clippy.log 2>&1; echo "clippy=$?" >> /tmp/clippy.status
+        run: cargo clippy -p dshap-core -- -D warnings
       - name: Run Unit, Fuzz & Numerical Invariant Suites
-        continue-on-error: true
-        run: cargo test --all --release > /tmp/test.log 2>&1; echo "test=$?" >> /tmp/clippy.status
-      - name: DIAG emit
-        if: always()
-        run: |
-          cat /tmp/clippy.status | while IFS= read -r l; do echo "::error::STATUS $l"; done
-          for f in /tmp/clippy.log /tmp/test.log /tmp/merkle.log; do
-            echo "== $f"; [ -f $f ] || continue
-            sed -E 's/\x1b\[[0-9;]*[a-zA-Z]//g' $f > $f.plain
-            grep -E "^error|panicked|FAILED|could not" -A5 $f.plain | head -40 | tr -d '%' | while IFS= read -r l; do echo "::error::E $l"; done
-            tail -12 $f.plain | tr -d '%' | while IFS= read -r l; do echo "::error::T $l"; done
-          done
-          exit 1
+        run: cargo test --all --release
       - name: Cross-Language Merkle Leaf/Root Parity
         # `cargo test` takes exactly one filter, so pass a shared prefix rather
         # than two names (which libtest rejects outright).
-        continue-on-error: true
-        run: cargo test -p dshap-core test_oz_merkle > /tmp/merkle.log 2>&1; echo "merkle=$?" >> /tmp/clippy.status
+        run: cargo test -p dshap-core test_oz_merkle
 
   stylus-wasm:
     name: Stylus Native Tests & WASM Build

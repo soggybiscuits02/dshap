@@ -557,22 +557,6 @@ fn additive_shapley(
     phi
 }
 
-/// Compute exact KNN-Shapley values on integer-labelled data.
-///
-/// Thin wrapper over [`knn_shapley_with_utility`] with
-/// [`UtilityKernel::DiscreteMatch`] and no Sybil discounting; kept for
-/// backward compatibility.
-///
-/// # Arguments
-/// * `train` — training embeddings, shape (N, D), row-major.
-/// * `train_labels` — training labels, shape (N,).
-/// * `queries` — query embeddings, shape (M, D), row-major.
-/// * `query_labels` — query labels, shape (M,).
-/// * `k` — neighbourhood size.
-/// * `query_batch_size` — queries per batch. `None` derives a batch of `m`.
-/// * `max_queries` — subsample at most this many queries (deterministic).
-/// * `seed` — seed for query subsampling.
-#[allow(clippy::too_many_arguments)]
 /// Subtract the per-column mean of the training rows from every training and
 /// query row. Both inputs are row-major with `dim` columns (`dim == query_dim`
 /// is checked by the caller). Translation leaves distances unchanged, so this
@@ -600,6 +584,22 @@ fn centre_by_train_mean(train: &[f64], dim: usize, queries: &[f64]) -> (Vec<f64>
     (centre(train), centre(queries))
 }
 
+/// Compute exact KNN-Shapley values on integer-labelled data.
+///
+/// Thin wrapper over [`knn_shapley_with_utility`] with
+/// [`UtilityKernel::DiscreteMatch`] and no Sybil discounting; kept for
+/// backward compatibility.
+///
+/// # Arguments
+/// * `train` — training embeddings, shape (N, D), row-major.
+/// * `train_labels` — training labels, shape (N,).
+/// * `queries` — query embeddings, shape (M, D), row-major.
+/// * `query_labels` — query labels, shape (M,).
+/// * `k` — neighbourhood size.
+/// * `query_batch_size` — queries per batch. `None` derives a batch of `m`.
+/// * `max_queries` — subsample at most this many queries (deterministic).
+/// * `seed` — seed for query subsampling.
+#[allow(clippy::too_many_arguments)]
 pub fn knn_shapley(
     train: &[f64],
     train_labels: &[i64],
