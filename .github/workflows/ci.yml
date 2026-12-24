@@ -38,9 +38,11 @@ jobs:
         run: |
           cat /tmp/clippy.status | while IFS= read -r l; do echo "::error::STATUS $l"; done
           for f in /tmp/clippy.log /tmp/test.log /tmp/merkle.log; do
-            echo "== $f"; [ -f $f ] && sed -E 's/\x1b\[[0-9;]*[a-zA-Z]//g' $f | grep -B4 -A2 -E "error|panicked|FAILED|-->" | head -60 | tr -d '%' | while IFS= read -r l; do echo "::error::$l"; done
+            echo "== $f"; [ -f $f ] || continue
+            sed -E 's/\x1b\[[0-9;]*[a-zA-Z]//g' $f > $f.plain
+            grep -E "^error|panicked|FAILED|could not" -A5 $f.plain | head -40 | tr -d '%' | while IFS= read -r l; do echo "::error::E $l"; done
+            tail -12 $f.plain | tr -d '%' | while IFS= read -r l; do echo "::error::T $l"; done
           done
-          [ -f /tmp/test.log ] && tail -5 /tmp/test.log | tr -d '%' | while IFS= read -r l; do echo "::error::TAIL $l"; done
           exit 1
       - name: Cross-Language Merkle Leaf/Root Parity
         # `cargo test` takes exactly one filter, so pass a shared prefix rather
