@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 // Zero-Knowledge Anonymous Claim Circuit for dshap VerifiableDataEscrow
 //
 // Public inputs (verified on-chain by Solidity verifier):

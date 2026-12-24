@@ -287,7 +287,7 @@ contract VerifiableDataEscrow is ReentrancyGuard {
      * @param bps     Basis points committed inside the leaf.
      * @param proof   Sibling hashes from leaf to `payoutRoot`.
      *
-     * @dev Proof Verification Guardrail (anti-LARP): no valid Merkle proof,
+     * @dev Proof verification guardrail: no valid Merkle proof,
      *      no payout. `MerkleProof.verify(proof, payoutRoot, leaf)` must return
      *      true before any state changes or token transfers occur. An empty
      *      proof array only verifies for a single-leaf tree where the leaf
@@ -297,9 +297,10 @@ contract VerifiableDataEscrow is ReentrancyGuard {
      *      valid inclusion proof against the committed `payoutRoot`.
      *
      *      When `stylusVerifier` is set, the Stylus verifier is tried first and
-     *      the Solidity loop is skipped on success. See `_verifyPayoutProof`:
-     *      the Stylus result can only ever *save gas*, never admit a claim the
-     *      Solidity verifier would reject.
+     *      a `true` result is accepted without the Solidity check. So a Stylus
+     *      verifier that disagrees with `MerkleProof.verify` can admit a claim
+     *      that Solidity would reject. `stylusVerifier` is a trust assumption;
+     *      see `_verifyPayoutProof`.
      *
      *      CEI: the claimed bit and both counters are written before the token
      *      transfer, and `nonReentrant` covers the transfer for tokens with

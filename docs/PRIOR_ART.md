@@ -12,7 +12,7 @@ Checked via the GitHub API on 2026-12-02:
 |---|---|---|
 | [amiratag/DataShapley](https://github.com/amiratag/DataShapley) | MIT | permissive, but copying is still out of scope |
 | [opendataval/opendataval](https://github.com/opendataval/opendataval) | MIT | permissive, but copying is still out of scope |
-| [aai-institute/pyDVL](https://github.com/aai-institute/pyDVL) | **LGPL-3.0** | copying code would impose LGPL-3.0 on this MIT project |
+| [aai-institute/pyDVL](https://github.com/aai-institute/pyDVL) | **LGPL-3.0** | copying code would impose LGPL-3.0 on this Apache-2.0 project |
 
 The third row is the one that matters. "Zero licensing ambiguity" is only true
 while the implementation stays clean-room; vendoring any pyDVL source would

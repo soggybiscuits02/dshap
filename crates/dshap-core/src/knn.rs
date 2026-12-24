@@ -18,7 +18,7 @@ use rayon::prelude::*;
 ///
 /// A row contributing more than ``score_clamp`` times the median Shapley value
 /// is almost always poisoned data or label leakage, not genuine utility.
-/// Rejecting early prevents publishing a fake LARP result.
+/// Rejecting early prevents publishing a degenerate valuation.
 fn apply_score_clamp(
     phi: &[f64],
     score_clamp: Option<f64>,

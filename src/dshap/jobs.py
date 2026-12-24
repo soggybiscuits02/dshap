@@ -90,10 +90,6 @@ class JobConflictError(RuntimeError):
     """Raised when a job completes while another process is trying to run it."""
 
 
-# Similarity dtype used for every exact kNN job. Recorded in the manifest.
-KNN_PRECISION: Literal["float32", "float64"] = "float32"
-
-
 def default_home() -> Path:
     """Return ``$DSHAP_HOME`` or ``./.dshap``."""
     override = os.environ.get("DSHAP_HOME")
@@ -188,9 +184,13 @@ class JobSpec:
     seed: int = 0
     workers: int = 1
     checkpoint: bool = True
-    policy: PayoutPolicy = "shift"
+    policy: PayoutPolicy = "clamp"
     backend: str = "numpy"
     """KNN kernel to use: ``numpy`` (default) or ``rust`` (needs dshap-python)."""
+    precision: str = "float32"
+    """Similarity dtype for knn jobs. Inputs are centred before the cast; see knn_shapley."""
+    sybil_epsilon: float | None = None
+    """knn only: first-seen dedup radius. ``0`` removes exact duplicates; ``None`` disables."""
 
     def __post_init__(self) -> None:
         if self.estimator not in ESTIMATORS:
@@ -242,6 +242,14 @@ class JobSpec:
             raise JobError(f"unknown backend {self.backend!r}; choose from {KNN_BACKENDS}")
         if self.backend == "rust" and self.estimator != "knn":
             raise JobError("the rust backend only applies to knn jobs")
+        if self.precision not in ("float32", "float64"):
+            raise JobError(f"precision must be 'float32' or 'float64', got {self.precision!r}")
+        if self.sybil_epsilon is not None and (
+            not np.isfinite(self.sybil_epsilon) or self.sybil_epsilon < 0.0
+        ):
+            raise JobError(f"sybil_epsilon must be finite and >= 0, got {self.sybil_epsilon}")
+        if self.sybil_epsilon is not None and self.estimator != "knn":
+            raise JobError("sybil_epsilon only applies to knn jobs")
 
     def to_dict(self) -> dict[str, object]:
         """Return the public JSON form."""
@@ -265,6 +273,8 @@ class JobSpec:
             "checkpoint": self.checkpoint,
             "policy": self.policy,
             "backend": self.backend,
+            "precision": self.precision,
+            "sybil_epsilon": self.sybil_epsilon,
         }
 
     @classmethod
@@ -303,6 +313,14 @@ class JobSpec:
                 raise JobError(f"{name} must be a number")
             return float(value)
 
+        def optional_number(name: str) -> float | None:
+            value = payload.get(name)
+            if value is None:
+                return None
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise JobError(f"{name} must be a number or null")
+            return float(value)
+
         def boolean(name: str, default: bool) -> bool:
             value = payload.get(name, default)
             if not isinstance(value, bool):
@@ -338,8 +356,10 @@ class JobSpec:
             seed=integer("seed", 0),
             workers=integer("workers", 1),
             checkpoint=boolean("checkpoint", True),
-            policy=cast(PayoutPolicy, text("policy", "shift") or "shift"),
+            policy=cast(PayoutPolicy, text("policy", "clamp") or "clamp"),
             backend=text("backend", "numpy") or "numpy",
+            precision=text("precision", "float32") or "float32",
+            sybil_epsilon=optional_number("sybil_epsilon"),
         )
 
     def _identity_payload(self) -> dict[str, object]:
@@ -405,6 +425,8 @@ class JobSpec:
                 # tabular cache is not fragmented by irrelevant fields.
                 "k": self.k if self.estimator == "knn" else None,
                 "max_queries": self.max_queries if self.estimator == "knn" else None,
+                "precision": self.precision if self.estimator == "knn" else None,
+                "sybil_epsilon": self.sybil_epsilon if self.estimator == "knn" else None,
             }
         except OSError as exc:
             raise JobError(f"cannot read job inputs: {exc}") from exc
@@ -910,7 +932,8 @@ def _execute_snapshot(
             max_queries=spec.max_queries,
             seed=spec.seed,
             backend=cast(KNNBackend, spec.backend),
-            precision=KNN_PRECISION,
+            precision=cast(Literal["float32", "float64"], spec.precision),
+            sybil_epsilon=spec.sybil_epsilon,
         )
         phi = np.asarray(knn_result.phi, dtype=np.float64)
         stderr = np.zeros(knn_train.n, dtype=np.float64)
@@ -1042,7 +1065,8 @@ def _execute_snapshot(
                 "k": spec.k,
                 "max_queries": spec.max_queries,
                 "backend": spec.backend,
-                "precision": KNN_PRECISION,
+                "precision": spec.precision,
+                "sybil_epsilon": spec.sybil_epsilon,
                 "query_batch_size": diagnostics["query_batch_size"],
             }
         )

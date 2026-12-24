@@ -224,7 +224,7 @@ def _apply_score_clamp(
 
     A row contributing more than ``score_clamp`` times the median Shapley
     value is almost always poisoned data or label leakage, not genuine
-    utility. Rejecting early prevents publishing a fake LARP result.
+    utility. Rejecting early prevents publishing a degenerate valuation.
 
     Args:
         phi: Averaged Shapley values per training row.
@@ -557,7 +557,7 @@ def knn_shapley(
             value exceeds ``score_clamp * median(phi)``. A single row
             contributing >3x the median is almost always poisoned data or
             label leakage, not genuine utility — reject early rather than
-            publishing a fake LARP result. Set to ``None`` to disable.
+            publishing a degenerate valuation. Set to ``None`` to disable.
         query_weights: Optional per-query weights ``w_q >= 0`` with
             ``sum(w_q) == 1``, shape ``(M,)``. The value is then
             ``phi = sum_q w_q * phi_q``, so efficiency becomes
@@ -637,8 +637,15 @@ def knn_shapley(
         m = max_queries
 
     dtype = np.dtype(np.float32 if precision == "float32" else np.float64)
-    x = np.ascontiguousarray(features, dtype=dtype)
-    q_all = np.ascontiguousarray(query_features, dtype=dtype)
+    # Translate both sets by the training mean in float64 before casting. Distances
+    # are translation-invariant, so the exact values do not change. But casting raw
+    # coordinates such as (40.7, -74.0) to float32 keeps only ~7 significant digits
+    # of the offset, and neighbours that differ by 1e-2 then collide. Centering
+    # keeps the cast values small. Without it, float32 lost 13x relative accuracy
+    # and the top-20 rows on lat/lon-like data (see tests/test_numerics_regressions.py).
+    center = np.asarray(features, dtype=np.float64).mean(axis=0)
+    x = np.ascontiguousarray(np.asarray(features, dtype=np.float64) - center, dtype=dtype)
+    q_all = np.ascontiguousarray(np.asarray(query_features, dtype=np.float64) - center, dtype=dtype)
 
     if n < k:
         if discrete:

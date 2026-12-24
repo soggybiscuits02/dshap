@@ -275,7 +275,7 @@ def _engine_block(engine: object) -> dict[str, object]:
 def build_manifest(
     table: ValuesTable,
     *,
-    policy: PayoutPolicy = "shift",
+    policy: PayoutPolicy = "clamp",
     engine: Mapping[str, object] | None = None,
     run: Mapping[str, object] | None = None,
     data: Mapping[str, object] | None = None,
@@ -816,6 +816,11 @@ def verify_manifest_from_data(
             Literal["float32", "float64"], _as_str(run.get("precision"), "run.precision")
         ),
         backend=cast(KNNBackend, _as_str(run.get("backend"), "run.backend")),
+        sybil_epsilon=(
+            None
+            if run.get("sybil_epsilon") is None
+            else float(_as_float(run["sybil_epsilon"], "run.sybil_epsilon"))
+        ),
     )
     fresh = np.asarray(result.phi, dtype=np.float64)
     recomputed = np.array([fresh[position[row_id]] for row_id in manifest_ids], dtype=np.float64)

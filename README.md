@@ -105,9 +105,12 @@ dshap manifest build  --values values.json --out out.json
 dshap manifest verify --manifest out.json    # internal consistency only
 dshap manifest proof  --manifest out.json --row row-000021
 
-# Independent re-execution (kNN manifests) is Python-only for now; there is no CLI flag yet:
-#   from dshap.verify import verify_knn_files
-#   verify_knn_files(manifest, "vectors.npy", "labels.npy")
+# Independent re-execution (kNN manifests): re-hashes the raw inputs and re-runs KNN.
+dshap manifest verify --manifest out.json --embeddings vectors.npy --labels labels.npy
+
+# Precision and dedup are recorded in the manifest's run block and replayed on re-execution.
+dshap value knn --data vectors.npy --labels labels.npy --k 5 \
+    --precision float32 --sybil-epsilon 0 --manifest out.json
 
 # Maintenance.
 dshap prune       --values values.json --data dataset.csv --out-data kept.csv
@@ -281,17 +284,30 @@ indistinguishable (`min(3,1)/1/3 == min(3,2)/2/3`).
 
 ## Performance
 
-`scripts/bench_vs_python.py`, same process, same data, median of several runs.
-Ratios are stable; absolute times depend on the machine.
+**KNN precision.** `float32` is the default for the Python path, with inputs
+centred first. On a synthetic offset-coordinate test it matches `float64` to
+6.6e-6 relative error and top-20 overlap 1.0. Use `--precision float64` as the
+reference. The Rust kernel has not been checked against the offset case; it
+packs squared distances as `f32` into its sort key, and this has not been
+verified on offset coordinates.
 
-| Workload | Scale | Vectorized NumPy | `dshap-core` | Speedup |
+`scripts/bench_vs_python.py`, same process, same data, median of several runs.
+Absolute times depend on the machine. The table is a point-in-time record: it has
+not been re-measured against the current tree, and the Rust side was not re-run
+for this revision. Re-run `scripts/bench_vs_python.py` before quoting these
+ratios.
+
+The KNN baseline is `dshap.knn.exact.knn_shapley` (float64 by default, which is
+the reference). The Merkle ingest baseline is a pure-Python SHA-256 leaf hash.
+
+| Workload | Scale | Baseline | `dshap-core` | Speedup |
 | :--- | :--- | :---: | :---: | :---: |
 | Exact KNN-Shapley | 4,000×400×64d | 0.180 s | 0.019 s | **9.7×** |
 | Exact KNN-Shapley | 25,000×500×64d | 1.870 s | 0.235 s | **7.9×** |
-| Streaming Merkle ingest | 10⁶ rows (92.5 MB) | 1.390 s | 0.137 s | **10.1×** |
+| Merkle ingest (pure-Python SHA-256 leaves) | 10⁶ rows (92.5 MB) | 1.390 s | 0.137 s | **10.1×** |
 
 Ingestion is I/O-bound and swings between roughly 3.7× and 10.1× with page-cache
-state. [`BENCHMARKS.md`](BENCHMARKS.md) carries the gas profiles.
+state. Gas figures are in [`BENCHMARKS.md`](BENCHMARKS.md).
 
 ## Architecture
 
